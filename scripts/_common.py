@@ -143,12 +143,8 @@ def create_lr_scheduler(cfg: DictConfig, optimizer, total_steps: int | None = No
                 gamma=base_cfg.get("gamma", 0.1),
             )
         elif base_cfg.type == "CosineAnnealingLR":
-            nested_scheduler = CosineAnnealingLR(
-                optimizer,
-                t_max=base_cfg.get("t_max", 5000),
-                eta_min=base_cfg.get("eta_min", 0.0),
-                warm=base_cfg.get("warm", False),
-            )
+            steps_after_warmup = None if total_steps is None else total_steps - warmup_steps
+            nested_scheduler = _cosine_scheduler(base_cfg, optimizer, steps_after_warmup)
         elif base_cfg.type == "NullLRScheduler":
             nested_scheduler = NullLRScheduler(optimizer)
         else:
