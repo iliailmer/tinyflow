@@ -129,7 +129,7 @@ def main():
     )
     parser.add_argument("--fid-n", type=int, default=10_000, help="samples for the FID")
     parser.add_argument(
-        "--model-config", help="configs/model/<name>.yaml when --set changes the model"
+        "--model-config", help="model config name (unet_large) when --set changes the model"
     )
     parser.add_argument(
         "--set", nargs="*", default=[], help="fixed Hydra overrides for every trial"

@@ -150,7 +150,9 @@ def main():
     s = sub.add_parser("sample", help="generate samples with tinygrad")
     s.add_argument("--weights", required=True)
     s.add_argument("--dataset", default="cifar10", choices=["cifar10", "mnist"])
-    s.add_argument("--model-config", default="unet", help="configs/model/<name>.yaml")
+    s.add_argument(
+        "--model-config", default="unet", help="model config name, as in configs/model/<name>.yaml"
+    )
     s.add_argument(
         "--value-range",
         type=float,
