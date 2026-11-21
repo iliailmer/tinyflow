@@ -3,6 +3,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 import mlflow
+import numpy as np
 from loguru import logger
 from matplotlib import pyplot as plt
 from scipy.optimize import linear_sum_assignment
@@ -65,6 +66,7 @@ class BaseTrainer:
         ema_decay: float | None = None,
         grad_clip: float | None = None,
         ot_pairing: bool = False,
+        label_dropout: float = 0.1,
     ):
         self.model = model
         self.dataloader = dataloader
@@ -81,7 +83,8 @@ class BaseTrainer:
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.grad_clip = grad_clip
         self.ot_pairing = ot_pairing
-
+        self.num_classes = getattr(model, "num_classes", 0)
+        self.label_dropout = label_dropout
         self._losses = []
         self.global_step = 0
         self.accumulation_step = 0
@@ -163,24 +166,27 @@ class BaseTrainer:
         mlflow.log_figure(fig, "loss_curve.png")
         plt.close(fig)
 
-    def _train_step(self, x: T, t: T, x_0: T) -> T:
+    def _velocity(self, x_t: T, t: T, y: T | None) -> T:
+        return self.model(x_t, t) if y is None else self.model(x_t, t, y)  # pyright: ignore
+
+    def _train_step(self, x: T, t: T, x_0: T, y: T | None = None) -> T:
         x_t, dx_t = self.path.sample(x_1=x, t=t, x_0=x_0)
         self.optim.zero_grad()
-        loss = self.loss_fn(self.model(x_t, t), dx_t).backward()
+        loss = self.loss_fn(self._velocity(x_t, t, y), dx_t).backward()
         if self.grad_clip:
             clip_grad_norm(self.optim.params, self.grad_clip)
         # Realize the loss with the update. A loss.item() before optim.step() runs the
         # forward pass twice, and a loss.item() after it hangs the Metal GPU.
         return loss.realize(*self.optim.schedule_step())
 
-    def _accumulation_step(self, x: T, t: T, x_0: T) -> T:
+    def _accumulation_step(self, x: T, t: T, x_0: T, y: T | None = None) -> T:
         x_t, dx_t = self.path.sample(x_1=x, t=t, x_0=x_0)
         if self.accumulation_step == 0:
             self.optim.zero_grad()
 
         # Scale the loss so that accumulated gradients average over the steps
         loss = (
-            self.loss_fn(self.model(x_t, t), dx_t) / self.gradient_accumulation_steps
+            self.loss_fn(self._velocity(x_t, t, y), dx_t) / self.gradient_accumulation_steps
         ).backward()
         self.accumulation_step += 1
         if self.accumulation_step >= self.gradient_accumulation_steps:
@@ -223,23 +229,24 @@ class BaseTrainer:
         mean_loss_per_epoch = 0.0
         desc = f"Epoch {epoch_idx}" if epoch_idx is not None else ""
 
-        for x_batch, _ in tqdm(self.dataloader, desc=desc, leave=False):
+        for x_batch, labels in tqdm(self.dataloader, desc=desc, leave=False):
             x = T(x_batch).realize()
             t = self.time_sampler.sample(x.shape[0], 1).realize()
             x_0 = T.randn(*x.shape).realize()
             if self.ot_pairing:
                 x_0 = ot_pair(x_0, x)
+            y = self._train_labels(labels) if self.num_classes else None
 
             if self._jit_shape is None:
                 self._jit_shape = x.shape
 
             if self.gradient_accumulation_steps > 1:
-                loss = self._accumulation_step(x, t, x_0)
+                loss = self._accumulation_step(x, t, x_0, y)
             elif x.shape == self._jit_shape:
-                loss = self._jit_train_step(x, t, x_0)
+                loss = self._jit_train_step(x, t, x_0, y)
             else:
                 # The compiled step accepts one batch shape; a smaller last batch runs without JIT
-                loss = self._train_step(x, t, x_0)
+                loss = self._train_step(x, t, x_0, y)
 
             loss_value = loss.item()
             mean_loss_per_epoch += loss_value
@@ -257,6 +264,12 @@ class BaseTrainer:
         if epoch_idx is not None:
             logger.info(f"Loss: {mean_loss_per_epoch:.4f}")
         return mean_loss_per_epoch
+
+    def _train_labels(self, labels: np.ndarray) -> T:
+        """Labels with a fraction label_dropout replaced by "no class", for guidance."""
+        y = labels.astype(np.int32)
+        y[np.random.rand(len(y)) < self.label_dropout] = self.num_classes
+        return T(y).realize()
 
     def predict(self, cfg, solver: ODESolver):
         """Generate samples, save the snapshot figure under output_dir and log it to MLflow."""

@@ -36,6 +36,7 @@ def sample(args):
     from tinygrad.helpers import Context
     from tinygrad.tensor import Tensor as T
 
+    from tinyflow.nn import GuidedVelocity
     from tinyflow.solver import uniform_time_grid
     from tinyflow.trainer import BaseTrainer
     from tinyflow.utils import to_display
@@ -59,6 +60,10 @@ def sample(args):
     with Context(TRAINING=0):
         for start in range(0, args.n, args.batch_size):
             n = min(args.batch_size, args.n - start)
+            if model.num_classes:
+                # The same number of samples for each class
+                labels = T((start + np.arange(n)) % model.num_classes)
+                solver = create_solver(cfg, GuidedVelocity(model, labels, args.guidance))
             x = solver.solve(T.randn(n, channels, size, size), uniform_time_grid(args.steps))
             images = to_display(x.numpy(), value_range)
             batches.append((images * 255).round().astype(np.uint8))
@@ -162,6 +167,9 @@ def main():
     )
     s.add_argument("--solver", default="heun", choices=["euler", "heun", "midpoint", "rk4"])
     s.add_argument("--steps", type=int, default=50)
+    s.add_argument(
+        "--guidance", type=float, default=1.0, help="guidance scale for class-conditional models"
+    )
     s.add_argument("--n", type=int, default=10_000)
     s.add_argument("--batch-size", type=int, default=500)
     s.add_argument("--seed", type=int, default=0)

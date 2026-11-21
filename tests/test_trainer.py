@@ -7,7 +7,7 @@ from tinygrad.nn.state import get_parameters, safe_load
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.losses import mse
-from tinyflow.nn import BaseNeuralNetwork
+from tinyflow.nn import BaseNeuralNetwork, GuidedVelocity, UNet
 from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, WarmupScheduler
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
@@ -182,3 +182,47 @@ def test_ot_pair_finds_the_cheapest_permutation():
     assert sorted(map(tuple, paired.reshape(5, -1).round(5))) == sorted(
         map(tuple, x_0.reshape(5, -1).round(5))
     )
+
+
+class LabeledBatches:
+    """10 labeled 8x8 images in batches of 4."""
+
+    def __init__(self):
+        self.images = np.random.rand(10, 1, 8, 8).astype(np.float32)
+        self.labels = np.arange(10) % 3
+
+    def __len__(self):
+        return 3
+
+    def __iter__(self):
+        return iter([(self.images[i : i + 4], self.labels[i : i + 4]) for i in range(0, 10, 4)])
+
+
+def test_class_conditional_epoch_trains_the_class_embedding():
+    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
+    optim = Adam(get_parameters(model), lr=0.01)
+    trainer = BaseTrainer(
+        model=model,
+        dataloader=LabeledBatches(),
+        optim=optim,
+        loss_fn=mse,
+        path=AffinePath(LinearScheduler()),
+        time_sampler=UniformTimeSampler(),
+    )
+    before = model.class_embed.weight.numpy().copy()
+
+    with Context(TRAINING=1):
+        losses = [trainer.epoch(i) for i in range(3)]
+
+    assert np.isfinite(losses).all()
+    assert not np.allclose(before, model.class_embed.weight.numpy())
+
+
+def test_guidance_mixes_conditional_and_unconditional_velocity():
+    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
+    x, t, y = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 2])
+    v_y, v_none = model(x, t, y).numpy(), model(x, t).numpy()
+
+    for scale in [0.0, 1.0, 2.5]:
+        guided = GuidedVelocity(model, y, scale)(x, t).numpy()
+        np.testing.assert_allclose(guided, v_none + scale * (v_y - v_none), atol=1e-5)

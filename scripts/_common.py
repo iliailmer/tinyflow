@@ -51,6 +51,7 @@ def create_model(cfg: DictConfig):
             attention_resolutions=list(cfg.model.attention_resolutions),
             time_embed_dim=cfg.model.time_embed_dim,
             dropout=cfg.model.get("dropout", 0.0),
+            num_classes=cfg.model.get("num_classes", 0),
         )
 
     raise ValueError(f"Unknown model type: {model_type} with dataset type: {dataset_type}")
