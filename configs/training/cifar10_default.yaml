@@ -11,4 +11,5 @@ training:
   log_artifacts: true
   ema_decay: null
   grad_clip: null  # max global gradient norm; null = no clipping
+  ot_pairing: false  # pair noise and data in each batch by optimal transport
   checkpoint_every: null

@@ -3154,6 +3154,7 @@ dependencies = [
     { name = "pillow" },
     { name = "scikit-image" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "tinygrad" },
     { name = "tqdm" },
 ]
@@ -3182,6 +3183,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=12.1.1" },
     { name = "scikit-image", specifier = ">=0.25.2" },
     { name = "scikit-learn", specifier = ">=1.6.0" },
+    { name = "scipy", specifier = ">=1.14" },
     { name = "tinygrad", specifier = ">=0.14.0" },
     { name = "tqdm", specifier = ">=4.67.1" },
 ]

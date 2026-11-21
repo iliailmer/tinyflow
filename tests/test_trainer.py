@@ -12,7 +12,7 @@ from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, War
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
-from tinyflow.trainer import BaseTrainer, clip_grad_norm
+from tinyflow.trainer import BaseTrainer, clip_grad_norm, ot_pair
 
 
 class TinyModel(BaseNeuralNetwork):
@@ -165,3 +165,20 @@ def test_warmup_starts_at_the_first_step():
     with Context(TRAINING=1):
         trainer.epoch(1)
     assert optim.lr.item() == pytest.approx(0.01)
+
+
+def test_ot_pair_finds_the_cheapest_permutation():
+    from itertools import permutations
+
+    rng = np.random.default_rng(0)
+    x_0, x_1 = rng.normal(size=(2, 5, 2, 3)).astype(np.float32)
+    paired = ot_pair(T(x_0), T(x_1)).numpy()
+
+    def cost(noise):
+        return ((noise - x_1) ** 2).sum()
+
+    best = min(cost(x_0[list(p)]) for p in permutations(range(5)))
+    assert cost(paired) == pytest.approx(best, rel=1e-5)
+    assert sorted(map(tuple, paired.reshape(5, -1).round(5))) == sorted(
+        map(tuple, x_0.reshape(5, -1).round(5))
+    )
