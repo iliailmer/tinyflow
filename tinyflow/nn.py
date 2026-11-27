@@ -97,6 +97,8 @@ class UNet(BaseNeuralNetwork):
         dropout: Dropout probability in every conv block, in training only
         num_classes: With num_classes > 0 the model also takes a class label y. Label
             num_classes means "no class" and gives the unconditional velocity.
+        adaptive_norm: Condition the conv blocks by a scale and a shift after the
+            GroupNorm (AdaGN) instead of a bias before it
     """
 
     def __init__(
@@ -111,6 +113,7 @@ class UNet(BaseNeuralNetwork):
         time_embed_dim: int = 64,
         dropout: float = 0.0,
         num_classes: int = 0,
+        adaptive_norm: bool = False,
     ):
         super().__init__()
         *level_channels, bottleneck_channels = channels
@@ -122,7 +125,7 @@ class UNet(BaseNeuralNetwork):
         if num_classes:
             self.class_embed = nn.Embedding(num_classes + 1, time_dim)
 
-        block_args = {"time_dim": time_dim, "dropout": dropout}
+        block_args = {"time_dim": time_dim, "dropout": dropout, "adaptive_norm": adaptive_norm}
 
         def blocks(c_in: int, c_out: int, count: int) -> list:
             return [ConvBlock(c_in if i == 0 else c_out, c_out, **block_args) for i in range(count)]

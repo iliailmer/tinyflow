@@ -36,6 +36,7 @@ class TestUNet:
                 32,
                 {"channels": (16, 32, 64), "blocks_per_level": 2, "attention_resolutions": (16,)},
             ),
+            (3, 32, {"channels": (16, 32, 64), "adaptive_norm": True, "num_classes": 3}),
         ],
     )
     def test_output_shape(self, in_channels, image_size, kwargs):
