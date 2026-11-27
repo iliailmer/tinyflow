@@ -6,6 +6,7 @@ from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters, safe_load
 from tinygrad.tensor import Tensor as T
 
+from tinyflow.dataloader import BaseDataloader
 from tinyflow.losses import mse
 from tinyflow.nn import BaseNeuralNetwork, GuidedVelocity, UNet
 from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, WarmupScheduler
@@ -129,6 +130,58 @@ def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_p
     assert np.allclose(ema, expected["ema"])
     assert np.allclose(raw, expected["raw"])
     assert not np.allclose(ema, raw)
+
+
+def test_nested_ema_weights_keep_the_raw_weights():
+    trainer = make_trainer(ema_decay=0.9)
+    with Context(TRAINING=1):
+        trainer.epoch(0)
+    raw = trainer.model.linear.weight.numpy().copy()
+
+    with trainer.ema_weights():
+        with trainer.ema_weights():
+            pass
+        assert not np.allclose(trainer.model.linear.weight.numpy(), raw)
+
+    assert np.allclose(trainer.model.linear.weight.numpy(), raw)
+
+
+def test_resume_from_state_gives_the_same_run(tmp_path, monkeypatch):
+    """Training 2 epochs, saving the state and training 2 more matches 4 epochs in one run."""
+    monkeypatch.setattr("tinyflow.trainer.mlflow.log_metrics", lambda *args, **kwargs: None)
+    state = str(tmp_path / "state.safetensors")
+
+    def trainer_for(seed: int) -> BaseTrainer:
+        T.manual_seed(seed)
+        np.random.seed(seed)
+        images = np.random.RandomState(0).rand(12, 1, 2, 2).astype(np.float32)
+        trainer = make_trainer(lr_scheduler_gamma=0.9, ema_decay=0.9)
+        trainer.dataloader = BaseDataloader(images, np.zeros(12), batch_size=4, hflip=True)
+        trainer.model.linear.weight.assign(
+            T(np.random.RandomState(1).rand(4, 5).astype(np.float32))
+        )
+        trainer.num_epochs = 4
+        return trainer
+
+    def result(trainer: BaseTrainer) -> tuple[np.ndarray, np.ndarray]:
+        raw = trainer.model.linear.weight.numpy().copy()
+        with trainer.ema_weights():
+            return raw, trainer.model.linear.weight.numpy().copy()
+
+    full = trainer_for(0)
+    full.train()
+
+    first = trainer_for(0)
+    first.num_epochs = 2
+    first.train()
+    first.save_state(state, epochs_done=2)
+
+    resumed = trainer_for(123)
+    resumed.train(start_epoch=resumed.load_state(state))
+
+    for a, b in zip(result(full), result(resumed), strict=True):
+        assert np.allclose(a, b, atol=1e-6)
+    assert resumed.global_step == full.global_step
 
 
 def test_clip_grad_norm_scales_only_large_gradients():

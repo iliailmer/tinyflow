@@ -255,13 +255,16 @@ def train_images(cfg: DictConfig, model_name: str):
     trainer = create_trainer(cfg, model, time_sampler, dataloader, optim, path, lr_scheduler)
 
     checkpoint_every = cfg.training.get("checkpoint_every")
+    state_path = model_name.replace(".safetensors", "_state.safetensors")
+    start_epoch = trainer.load_state(cfg.training.resume) if cfg.training.get("resume") else 0
 
     def save_checkpoint(epoch_idx: int):
         epoch = epoch_idx + 1
         if checkpoint_every and epoch % checkpoint_every == 0:
             trainer.save_weights(model_name.replace(".safetensors", f"_ep{epoch:03d}.safetensors"))
+            trainer.save_state(state_path, epoch)
 
-    model = trainer.train(on_epoch_end=save_checkpoint)
+    model = trainer.train(on_epoch_end=save_checkpoint, start_epoch=start_epoch)
     if cfg.training.get("save_model", True):
         trainer.save_weights(model_name)
 

@@ -1,3 +1,4 @@
+import json
 import os
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -70,7 +71,6 @@ class BaseTrainer:
     ):
         self.model = model
         self.dataloader = dataloader
-        self._data_iter = iter(dataloader)
         self.optim = optim
         self.loss_fn = loss_fn
         self.path = path
@@ -104,13 +104,7 @@ class BaseTrainer:
         self._ema_steps = 0
         self._ema = [T(p.numpy()) for p in optim.params] if ema_decay else []
         self._jit_ema_step = TinyJit(self._ema_step)
-
-    def next_batch(self):
-        try:
-            return next(self._data_iter)
-        except StopIteration:
-            self._data_iter = iter(self.dataloader)
-            return next(self._data_iter)
+        self._ema_active = False
 
     def save_model(self, output_path: str = "model.safetensors"):
         safe_save(get_state_dict(self.model), output_path)
@@ -129,9 +123,73 @@ class BaseTrainer:
     ):
         return load_state_dict(model, safe_load(model_path), strict=strict)
 
-    def train(self, on_epoch_end: Callable[[int], None] | None = None) -> BaseNeuralNetwork:
-        """Train for num_epochs. on_epoch_end(epoch_idx) is called after each epoch."""
-        pbar = tqdm(range(self.num_epochs))
+    def save_state(self, path: str, epochs_done: int):
+        """
+        Save all that training needs to continue after epochs_done epochs: the weights,
+        the optimizer, the EMA weights, the step counters and the random state.
+        """
+        tensors = {f"model.{k}": v for k, v in get_state_dict(self.model).items()}
+        optim = get_state_dict(self.optim)
+        tensors |= {f"optim.{k}": v for k, v in optim.items() if not k.startswith("params.")}
+        tensors |= {f"ema.{i}": e for i, e in enumerate(self._ema)}
+        for device, seed in T._device_seeds.items():
+            tensors[f"rng_seed.{device}"] = seed
+            tensors[f"rng_counter.{device}"] = T._device_rng_counters[device]
+        _, key, pos, has_gauss, cached_gauss = np.random.get_state()
+        tensors["np_rng_key"] = T(key)
+        meta = {
+            "epochs_done": epochs_done,
+            "global_step": self.global_step,
+            "ema_steps": self._ema_steps,
+            "accumulation_step": self.accumulation_step,
+            "tinygrad_seed": T._seed,
+            "np_rng": [pos, has_gauss, cached_gauss],
+        }
+        safe_save(tensors, path, {"state": json.dumps(meta)})
+        print(f"✓ Training state saved to: {path}")
+
+    def load_state(self, path: str) -> int:
+        """Load a file from save_state. Returns the number of epochs done."""
+        tensors = safe_load(path)
+        with open(path, "rb") as f:
+            header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+        meta = json.loads(header["__metadata__"]["state"])
+
+        def part(prefix: str) -> dict[str, T]:
+            return {k[len(prefix) :]: v for k, v in tensors.items() if k.startswith(prefix)}
+
+        load_state_dict(self.model, part("model."), verbose=False)
+        load_state_dict(self.optim, part("optim."), strict=False, verbose=False)
+        if len(part("ema.")) != len(self._ema):
+            raise ValueError(
+                f"{path} has {len(part('ema.'))} EMA tensors, the trainer {len(self._ema)}"
+            )
+        for i, e in enumerate(self._ema):
+            e.assign(part("ema.")[str(i)].to(e.device)).realize()
+
+        T._seed = meta["tinygrad_seed"]
+        T._device_seeds = {d: t.to(d).contiguous().realize() for d, t in part("rng_seed.").items()}
+        T._device_rng_counters = {
+            d: t.to(d).contiguous().realize() for d, t in part("rng_counter.").items()
+        }
+        np.random.set_state(("MT19937", tensors["np_rng_key"].numpy(), *meta["np_rng"]))
+
+        self.global_step = meta["global_step"]
+        self._ema_steps = meta["ema_steps"]
+        self.accumulation_step = meta["accumulation_step"]
+        if self.lr_scheduler is not None:
+            self.lr_scheduler.step(self.global_step)
+        self.optim.lr.realize()
+        return meta["epochs_done"]
+
+    def train(
+        self, on_epoch_end: Callable[[int], None] | None = None, start_epoch: int = 0
+    ) -> BaseNeuralNetwork:
+        """
+        Train from start_epoch to num_epochs. on_epoch_end(epoch_idx) is called after
+        each epoch. To continue a run, load_state first and pass the epochs it returns.
+        """
+        pbar = tqdm(range(start_epoch, self.num_epochs))
         with Context(TRAINING=1):
             for epoch_idx in pbar:
                 mean_loss = self.epoch(epoch_idx)
@@ -214,15 +272,20 @@ class BaseTrainer:
 
     @contextmanager
     def ema_weights(self):
-        """Put the EMA weights into the model inside the block. Does nothing when EMA is off."""
-        if not self._ema:
+        """
+        Put the EMA weights into the model inside the block. Does nothing when EMA is off
+        or the EMA weights are already in the model.
+        """
+        if not self._ema or self._ema_active:
             yield
             return
         raw = [p.numpy() for p in self.optim.params]
         T.realize(*[p.assign(e) for p, e in zip(self.optim.params, self._ema, strict=True)])
+        self._ema_active = True
         try:
             yield
         finally:
+            self._ema_active = False
             T.realize(*[p.assign(T(r)) for p, r in zip(self.optim.params, raw, strict=True)])
 
     def epoch(self, epoch_idx: int | None):

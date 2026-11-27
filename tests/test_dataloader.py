@@ -53,6 +53,14 @@ class TestBaseDataloader:
         assert sorted(first.tolist()) == sorted(second.tolist()) == list(range(64))
         assert first.tolist() != second.tolist()
 
+    def test_a_second_pass_does_not_reset_the_first(self):
+        loader = make_loader(n=64, batch_size=8)
+        first = iter(loader)
+        labels = [next(first)[1]]
+        _ = list(loader)
+        labels += [batch_labels for _, batch_labels in first]
+        assert sorted(np.concatenate(labels).tolist()) == list(range(64))
+
     def test_shuffle_keeps_images_and_labels_together(self):
         for images, labels in make_loader(n=64, batch_size=8):
             assert images[:, 0].tolist() == labels.tolist()
