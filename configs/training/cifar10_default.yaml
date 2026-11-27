@@ -1,5 +1,8 @@
 # @package _global_
 
+defaults:
+  - override /time_sampler: logit_normal
+
 training:
   num_epochs: 1
   step_size: 0.05
