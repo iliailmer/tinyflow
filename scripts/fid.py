@@ -47,7 +47,14 @@ def sample(args):
     )
     model = create_model(cfg)
     BaseTrainer.load_model(model, args.weights)
-    solver = create_solver(cfg, model)
+    guided = (
+        GuidedVelocity(
+            model, T.zeros(max(1, min(args.batch_size, args.n)), dtype="int32"), args.guidance
+        )
+        if model.num_classes
+        else None
+    )
+    solver = create_solver(cfg, guided or model)
     channels, size = IMAGE_SHAPES[args.dataset]
     value_range = args.value_range or OmegaConf.load(
         f"configs/dataset/{args.dataset}.yaml"
@@ -60,10 +67,9 @@ def sample(args):
     with Context(TRAINING=0):
         for start in range(0, args.n, args.batch_size):
             n = min(args.batch_size, args.n - start)
-            if model.num_classes:
+            if guided is not None:
                 # The same number of samples for each class
-                labels = T((start + np.arange(n)) % model.num_classes)
-                solver = create_solver(cfg, GuidedVelocity(model, labels, args.guidance))
+                guided.set_labels(T((start + np.arange(n)) % model.num_classes))
             x = solver.solve(T.randn(n, channels, size, size), uniform_time_grid(args.steps))
             images = to_display(x.numpy(), value_range)
             batches.append((images * 255).round().astype(np.uint8))
@@ -86,7 +92,7 @@ def load_real(dataset: str, train: bool) -> np.ndarray:
 
         if not train:
             raise ValueError("No MNIST test split on disk")
-        return (MNISTLoader(shuffle=False).images * 255).round().astype(np.uint8)
+        return (MNISTLoader(shuffle=False, flatten=False).images * 255).round().astype(np.uint8)
     if dataset == "fashion_mnist":
         from tinyflow.dataloader import FashionMNISTLoader
 

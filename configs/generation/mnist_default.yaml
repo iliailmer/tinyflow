@@ -9,6 +9,8 @@ generation:
   num_steps: 20  # Number of ODE steps for generation
   seed: 42  # Random seed
   animated: false  # Set to true to generate animation (or use --animated flag)
+  guidance_scale: 1.0  # Class-conditional models: CFG weight
+  class_label: null  # Class-conditional models: single class id, or null for balanced classes
 
   # Animation settings (only used if animated is true)
   num_frames: 20  # Number of frames in animation

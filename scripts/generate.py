@@ -39,6 +39,7 @@ from tinygrad.helpers import TRAINING
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
+from tinyflow.nn import GuidedVelocity
 from tinyflow.solver import uniform_time_grid
 from tinyflow.trainer import BaseTrainer
 from tinyflow.utils import solve_with_snapshots, to_display
@@ -212,7 +213,16 @@ def run_image_generation(cfg: DictConfig, animated: bool):
     # Note: Scheduler/path not needed at generation time - the model has already
     # learned the velocity field during training
     dataset_config = get_dataset_config(cfg)
-    solver = create_solver(cfg, model)
+    rhs = model
+    if getattr(model, "num_classes", 0):
+        batch_size = cfg.generation.grid_size * cfg.generation.grid_size
+        class_label = cfg.generation.get("class_label")
+        if class_label is not None:
+            labels = T(np.full(batch_size, int(class_label), dtype=np.int32))
+        else:
+            labels = T(np.arange(batch_size, dtype=np.int32) % model.num_classes)
+        rhs = GuidedVelocity(model, labels, cfg.generation.get("guidance_scale", 1.0))
+    solver = create_solver(cfg, rhs)
 
     if animated:
         generate_image_animation(cfg, model, solver, dataset_config)

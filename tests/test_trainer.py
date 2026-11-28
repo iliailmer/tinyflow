@@ -279,3 +279,75 @@ def test_guidance_mixes_conditional_and_unconditional_velocity():
     for scale in [0.0, 1.0, 2.5]:
         guided = GuidedVelocity(model, y, scale)(x, t).numpy()
         np.testing.assert_allclose(guided, v_none + scale * (v_y - v_none), atol=1e-5)
+
+
+def test_guidance_short_circuits_and_updates_labels():
+    from tinyflow.solver import Heun, uniform_time_grid
+    from tinyflow.utils import preprocess_time
+
+    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3)
+    seen_batches = []
+    orig_call = UNet.__call__
+
+    def spy_call(self, x, t, y=None):
+        seen_batches.append(x.shape[0])
+        return orig_call(self, x, t, y)
+
+    UNet.__call__ = spy_call  # pyright: ignore
+    try:
+        x, t, y1, y2 = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 1]), T([2, 0])
+        GuidedVelocity(model, y1, 0.0)(x, t).realize()
+        GuidedVelocity(model, y1, 1.0)(x, t).realize()
+        GuidedVelocity(model, y1, 2.0)(x, t).realize()
+        assert seen_batches == [2, 2, 4]
+    finally:
+        UNet.__call__ = orig_call  # pyright: ignore
+
+    guided = GuidedVelocity(model, y1, 2.0)
+    solver = Heun(guided, preprocess_hook=preprocess_time)
+    grid = uniform_time_grid(3)
+    out1 = solver.solve(x, grid, jit=True).numpy()
+    guided.set_labels(y2)
+    # set_labels must not mutate the caller's original label tensor
+    assert y1.numpy().tolist() == [0, 1]
+    out2 = solver.solve(x, grid, jit=True).numpy()
+    expected2 = Heun(GuidedVelocity(model, y2, 2.0), preprocess_hook=preprocess_time).solve(
+        x, grid, jit=False
+    )
+    assert not np.allclose(out1, out2)
+    np.testing.assert_allclose(out2, expected2.numpy(), atol=1e-5)
+
+    # Trailing smaller batch
+    guided.set_labels(T([1]))
+    out_small = solver.solve(x[:1], grid, jit=True).numpy()
+    expected_small = Heun(
+        GuidedVelocity(model, T([1]), 2.0), preprocess_hook=preprocess_time
+    ).solve(x[:1], grid, jit=False)
+    np.testing.assert_allclose(out_small, expected_small.numpy(), atol=1e-5)
+
+
+def test_global_step_increments_without_lr_scheduler():
+    trainer = make_trainer()
+    with Context(TRAINING=1):
+        trainer.epoch(0)
+    assert trainer.global_step == 3
+
+
+def test_save_state_rejects_active_ema(tmp_path):
+    trainer = make_trainer(ema_decay=0.9)
+    with trainer.ema_weights(), pytest.raises(RuntimeError, match="EMA"):
+        trainer.save_state(str(tmp_path / "state.safetensors"), epochs_done=1)
+
+
+def test_save_weights_handles_non_safetensors_suffix(tmp_path):
+    trainer = make_trainer(ema_decay=0.9)
+    with Context(TRAINING=1):
+        trainer.epoch(0)
+    out = tmp_path / "model.ckpt"
+    trainer.save_weights(str(out))
+    raw = tmp_path / "model_raw.ckpt"
+    assert out.exists() and raw.exists()
+    assert not np.allclose(
+        safe_load(str(out))["linear.weight"].numpy(),
+        safe_load(str(raw))["linear.weight"].numpy(),
+    )

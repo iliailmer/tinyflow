@@ -10,7 +10,7 @@ from matplotlib import pyplot as plt
 from scipy.optimize import linear_sum_assignment
 from tinygrad.engine.jit import TinyJit
 from tinygrad.helpers import Context
-from tinygrad.nn.optim import LAMB
+from tinygrad.nn.optim import Optimizer
 from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load, safe_save
 from tinygrad.tensor import Tensor as T
 from tqdm.auto import tqdm
@@ -56,7 +56,7 @@ class BaseTrainer:
         self,
         model: BaseNeuralNetwork,
         dataloader: BaseDataloader,
-        optim: LAMB,
+        optim: Optimizer,
         loss_fn: Callable,
         path: Path,
         num_epochs: int = 10_000,
@@ -113,7 +113,8 @@ class BaseTrainer:
     def save_weights(self, output_path: str):
         """Save the model. With EMA on, save the EMA weights there and the raw ones as <name>_raw."""
         if self._ema:
-            self.save_model(output_path.replace(".safetensors", "_raw.safetensors"))
+            stem, ext = os.path.splitext(output_path)
+            self.save_model(f"{stem}_raw{ext}")
         with self.ema_weights():
             self.save_model(output_path)
 
@@ -128,6 +129,8 @@ class BaseTrainer:
         Save all that training needs to continue after epochs_done epochs: the weights,
         the optimizer, the EMA weights, the step counters and the random state.
         """
+        if self._ema_active:
+            raise RuntimeError("Cannot save training state while EMA weights are active")
         tensors = {f"model.{k}": v for k, v in get_state_dict(self.model).items()}
         optim = get_state_dict(self.optim)
         tensors |= {f"optim.{k}": v for k, v in optim.items() if not k.startswith("params.")}
@@ -315,13 +318,13 @@ class BaseTrainer:
             mean_loss_per_epoch += loss_value
             self._losses.append(loss_value)
 
-            if self.accumulation_step == 0 and self._ema:
-                self._update_ema()
-
-            if self.accumulation_step == 0 and self.lr_scheduler is not None:
+            if self.accumulation_step == 0:
+                if self._ema:
+                    self._update_ema()
                 self.global_step += 1
-                self.lr_scheduler.step(self.global_step)
-                self.optim.lr.realize()
+                if self.lr_scheduler is not None:
+                    self.lr_scheduler.step(self.global_step)
+                    self.optim.lr.realize()
 
         mean_loss_per_epoch = mean_loss_per_epoch / len(self.dataloader)
         if epoch_idx is not None:

@@ -51,5 +51,30 @@ def test_time_embedding_separates_close_times():
     assert abs(embedding[0] - embedding[1]).max() > 0.5
 
 
+def test_class_conditioning_changes_output():
+    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3)
+    x, t = T.randn(2, 1, 8, 8), T([[0.2], [0.8]])
+    v0 = model(x, t, T([0, 1])).numpy()
+    v1 = model(x, t, T([2, 0])).numpy()
+    v_none = model(x, t).numpy()
+    assert not (v0 == v1).all()
+    assert not (v0 == v_none).all()
+
+
+def test_adagn_flows_gradients_to_time_and_class_embeddings():
+    from tinygrad.helpers import Context
+
+    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3, adaptive_norm=True)
+    x, t, y = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 2])
+    with Context(TRAINING=1):
+        loss = model(x, t, y).square().mean()
+        loss.backward()
+    assert model.class_embed.weight.grad is not None
+    assert float(model.class_embed.weight.grad.abs().sum().item()) > 0
+    time_proj = model.encoder[0][0].time_proj
+    assert time_proj is not None and time_proj.weight.grad is not None
+    assert float(time_proj.weight.grad.abs().sum().item()) > 0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
