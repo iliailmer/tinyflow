@@ -81,6 +81,7 @@ class BaseTrainer:
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.grad_clip = grad_clip
         self.ot_pairing = ot_pairing
+
         self._losses = []
         self.global_step = 0
         self.accumulation_step = 0
