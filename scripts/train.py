@@ -143,6 +143,7 @@ def create_trainer(
         gradient_accumulation_steps=gradient_accumulation_steps,
         ema_decay=cfg.training.get("ema_decay"),
         grad_clip=cfg.training.get("grad_clip"),
+        ot_pairing=cfg.training.get("ot_pairing", False),
     )
 
 

@@ -14,7 +14,7 @@ defaults:
 # MLflow tracking settings
 mlflow:
   experiment_name: "flow_matching"
-  tracking_uri: "sqlite:///mlflow.db"
+  tracking_uri: ${oc.env:MLFLOW_TRACKING_URI,sqlite:///mlflow.db}
 
 # Random seed for reproducibility
 seed: 42

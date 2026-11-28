@@ -13,6 +13,7 @@ dependencies = [
   "pillow>=12.1.1",
   "scikit-image>=0.25.2",
   "scikit-learn>=1.6.0",
+  "scipy>=1.14",
   "tinygrad>=0.14.0",
   "tqdm>=4.67.1",
 ]

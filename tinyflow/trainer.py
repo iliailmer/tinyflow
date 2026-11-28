@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import mlflow
 from loguru import logger
 from matplotlib import pyplot as plt
+from scipy.optimize import linear_sum_assignment
 from tinygrad.engine.jit import TinyJit
 from tinygrad.helpers import Context
 from tinygrad.nn.optim import LAMB
@@ -34,6 +35,14 @@ def clip_grad_norm(params: list[T], max_norm: float) -> T:
     return norm
 
 
+def ot_pair(x_0: T, x_1: T) -> T:
+    """Reorder the noise x_0 so that the pairs (x_0[i], x_1[i]) have the least total squared distance."""
+    # The squared norms add a constant to each row and column, so they do not change the pairing
+    cost = -(x_1.flatten(1) @ x_0.flatten(1).T)
+    _, cols = linear_sum_assignment(cost.numpy())
+    return x_0[T(cols)].realize()
+
+
 class BaseTrainer:
     """Training loop with MLflow logging. Subclasses set the three class attributes."""
 
@@ -55,6 +64,7 @@ class BaseTrainer:
         gradient_accumulation_steps: int = 1,
         ema_decay: float | None = None,
         grad_clip: float | None = None,
+        ot_pairing: bool = False,
     ):
         self.model = model
         self.dataloader = dataloader
@@ -70,6 +80,8 @@ class BaseTrainer:
         self.time_sampler = time_sampler
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.grad_clip = grad_clip
+        self.ot_pairing = ot_pairing
+
         self._losses = []
         self.global_step = 0
         self.accumulation_step = 0
@@ -215,6 +227,8 @@ class BaseTrainer:
             x = T(x_batch).realize()
             t = self.time_sampler.sample(x.shape[0], 1).realize()
             x_0 = T.randn(*x.shape).realize()
+            if self.ot_pairing:
+                x_0 = ot_pair(x_0, x)
 
             if self._jit_shape is None:
                 self._jit_shape = x.shape
