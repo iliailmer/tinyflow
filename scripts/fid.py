@@ -87,6 +87,11 @@ def load_real(dataset: str, train: bool) -> np.ndarray:
         if not train:
             raise ValueError("No MNIST test split on disk")
         return (MNISTLoader(shuffle=False).images * 255).round().astype(np.uint8)
+    if dataset == "fashion_mnist":
+        from tinyflow.dataloader import FashionMNISTLoader
+
+        images = FashionMNISTLoader(shuffle=False, train=train).images
+        return (images * 255).round().astype(np.uint8)
     raise ValueError(f"Unknown dataset: {dataset}")
 
 
@@ -154,7 +159,7 @@ def main():
 
     s = sub.add_parser("sample", help="generate samples with tinygrad")
     s.add_argument("--weights", required=True)
-    s.add_argument("--dataset", default="cifar10", choices=["cifar10", "mnist"])
+    s.add_argument("--dataset", default="cifar10", choices=["cifar10", "mnist", "fashion_mnist"])
     s.add_argument(
         "--model-config", default="unet", help="model config name, as in configs/model/<name>.yaml"
     )
