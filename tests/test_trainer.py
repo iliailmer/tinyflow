@@ -14,6 +14,7 @@ from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
 from tinyflow.trainer import BaseTrainer, clip_grad_norm, ot_pair
 
+
 class TinyModel(BaseNeuralNetwork):
     def __init__(self):
         self.linear = nn.Linear(5, 4)
@@ -181,4 +182,3 @@ def test_ot_pair_finds_the_cheapest_permutation():
     assert sorted(map(tuple, paired.reshape(5, -1).round(5))) == sorted(
         map(tuple, x_0.reshape(5, -1).round(5))
     )
-
