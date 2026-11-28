@@ -95,6 +95,10 @@ class UNet(BaseNeuralNetwork):
         time_embed_dim: Dimension of the sinusoidal time embedding. An MLP maps it to a
             time vector of 4 times this size, which is added in every conv block.
         dropout: Dropout probability in every conv block, in training only
+        num_classes: With num_classes > 0 the model also takes a class label y. Label
+            num_classes means "no class" and gives the unconditional velocity.
+        adaptive_norm: Condition the conv blocks by a scale and a shift after the
+            GroupNorm (AdaGN) instead of a bias before it
     """
 
     def __init__(
@@ -108,6 +112,8 @@ class UNet(BaseNeuralNetwork):
         num_heads: int = 4,
         time_embed_dim: int = 64,
         dropout: float = 0.0,
+        num_classes: int = 0,
+        adaptive_norm: bool = False,
     ):
         super().__init__()
         *level_channels, bottleneck_channels = channels
@@ -115,8 +121,11 @@ class UNet(BaseNeuralNetwork):
         time_dim = 4 * time_embed_dim
         self.time_embed = SinusoidalTimeEmbedding(time_embed_dim)
         self.time_mlp = [nn.Linear(time_embed_dim, time_dim), nn.Linear(time_dim, time_dim)]
+        self.num_classes = num_classes
+        if num_classes:
+            self.class_embed = nn.Embedding(num_classes + 1, time_dim)
 
-        block_args = {"time_dim": time_dim, "dropout": dropout}
+        block_args = {"time_dim": time_dim, "dropout": dropout, "adaptive_norm": adaptive_norm}
 
         def blocks(c_in: int, c_out: int, count: int) -> list:
             return [ConvBlock(c_in if i == 0 else c_out, c_out, **block_args) for i in range(count)]
@@ -156,16 +165,21 @@ class UNet(BaseNeuralNetwork):
 
         self.final_layer = nn.Conv2d(c_prev, out_channels or in_channels, kernel_size=1)
 
-    def __call__(self, x: Tensor, t: Tensor) -> Tensor:
+    def __call__(self, x: Tensor, t: Tensor, y: Tensor | None = None) -> Tensor:
         """
         Args:
             x: Images, shape (batch_size, in_channels, image_size, image_size)
             t: Time, shape (batch_size, 1)
+            y: Class labels, shape (batch_size,); None means "no class"
 
         Returns:
             Predicted velocity, same shape as x with out_channels channels
         """
         t_emb = self.time_mlp[1](self.time_mlp[0](self.time_embed(t)).swish())
+        if self.num_classes:
+            if y is None:
+                y = Tensor.full((x.shape[0],), self.num_classes, dtype="int32")
+            t_emb = t_emb + self.class_embed(y)
 
         def apply(level_blocks: list, h: Tensor) -> Tensor:
             for block in level_blocks:
@@ -186,6 +200,27 @@ class UNet(BaseNeuralNetwork):
             h = apply(level_blocks, h.cat(skip, dim=1))
 
         return self.final_layer(h)
+
+
+class GuidedVelocity(BaseNeuralNetwork):
+    """
+    Classifier-free guidance for a class-conditional UNet, as an ODE right-hand side.
+
+    v = v_none + scale * (v_y - v_none). scale = 1 is the plain conditional model, and
+    scale = 0 the unconditional one. Both velocities come from one model call on a
+    batch of twice the size.
+    """
+
+    def __init__(self, model: UNet, y: Tensor, scale: float):
+        if not model.num_classes:
+            raise ValueError("guidance needs a model with num_classes > 0")
+        self.model = model
+        self.y = y.cast("int32").cat(Tensor.full(y.shape, model.num_classes, dtype="int32"))
+        self.scale = scale
+
+    def __call__(self, x: Tensor, t: Tensor) -> Tensor:
+        v_y, v_none = self.model(x.cat(x), t.cat(t), self.y).chunk(2)
+        return v_none + self.scale * (v_y - v_none)
 
 
 MLP = MLPNetwork

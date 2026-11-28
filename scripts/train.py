@@ -30,6 +30,7 @@ import os
 import hydra
 import matplotlib.pyplot as plt
 import mlflow
+import numpy as np
 from _common import (
     create_lr_scheduler,
     create_model,
@@ -50,6 +51,7 @@ from tqdm.auto import tqdm
 
 from tinyflow.dataloader import CIFAR10Loader, FashionMNISTLoader, MNISTLoader
 from tinyflow.losses import mse
+from tinyflow.nn import GuidedVelocity
 from tinyflow.path import AffinePath
 from tinyflow.solver import uniform_time_grid
 from tinyflow.trainer import CIFAR10Trainer, MNISTTrainer
@@ -144,6 +146,7 @@ def create_trainer(
         ema_decay=cfg.training.get("ema_decay"),
         grad_clip=cfg.training.get("grad_clip"),
         ot_pairing=cfg.training.get("ot_pairing", False),
+        label_dropout=cfg.training.get("label_dropout", 0.1),
     )
 
 
@@ -252,13 +255,16 @@ def train_images(cfg: DictConfig, model_name: str):
     trainer = create_trainer(cfg, model, time_sampler, dataloader, optim, path, lr_scheduler)
 
     checkpoint_every = cfg.training.get("checkpoint_every")
+    state_path = model_name.replace(".safetensors", "_state.safetensors")
+    start_epoch = trainer.load_state(cfg.training.resume) if cfg.training.get("resume") else 0
 
     def save_checkpoint(epoch_idx: int):
         epoch = epoch_idx + 1
         if checkpoint_every and epoch % checkpoint_every == 0:
             trainer.save_weights(model_name.replace(".safetensors", f"_ep{epoch:03d}.safetensors"))
+            trainer.save_state(state_path, epoch)
 
-    model = trainer.train(on_epoch_end=save_checkpoint)
+    model = trainer.train(on_epoch_end=save_checkpoint, start_epoch=start_epoch)
     if cfg.training.get("save_model", True):
         trainer.save_weights(model_name)
 
@@ -267,7 +273,12 @@ def train_images(cfg: DictConfig, model_name: str):
 
     with trainer.ema_weights():
         if cfg.training.get("generate_samples", True):
-            solver = create_solver(cfg, model)
+            rhs = model
+            if getattr(model, "num_classes", 0):
+                n = cfg.training.get("n_samples", 1)
+                labels = T(np.arange(n) % model.num_classes)
+                rhs = GuidedVelocity(model, labels, cfg.training.get("guidance_scale", 1.0))
+            solver = create_solver(cfg, rhs)
             trainer.predict(cfg, solver)
 
 

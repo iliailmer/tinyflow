@@ -8,3 +8,4 @@ model:
   attention_resolutions: []
   time_embed_dim: 64
   dropout: 0.0  # in every conv block, training only
+  num_classes: 0  # 10 for class-conditional generation (CIFAR-10, MNIST)

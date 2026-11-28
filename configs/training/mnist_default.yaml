@@ -12,4 +12,7 @@ training:
   ema_decay: null
   grad_clip: null  # max global gradient norm; null = no clipping
   ot_pairing: false  # pair noise and data in each batch by optimal transport
+  label_dropout: 0.1  # class-conditional models: share of labels set to "no class"
+  guidance_scale: 1.0  # class-conditional models: guidance in the end-of-training samples
   checkpoint_every: null
+  resume: null  # path of a <model>_state.safetensors file to continue training from

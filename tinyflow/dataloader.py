@@ -1,5 +1,6 @@
 import os
 import struct
+from collections.abc import Iterator
 from glob import glob
 
 import numpy as np
@@ -63,29 +64,22 @@ class BaseDataloader:
         self.shuffle = shuffle
         self.drop_last = drop_last
         self.hflip = hflip
-        self.index = 0
-        self._order = np.arange(len(images))
 
     def __len__(self) -> int:
         full_batches, rest = divmod(len(self.images), self.batch_size)
         return full_batches if self.drop_last or rest == 0 else full_batches + 1
 
-    def __iter__(self):
-        self.index = 0
-        if self.shuffle:
-            self._order = np.random.permutation(len(self.images))
-        return self
-
-    def __next__(self) -> tuple[np.ndarray, np.ndarray]:
-        if self.index >= len(self) * self.batch_size:
-            raise StopIteration
-        batch = self._order[self.index : self.index + self.batch_size]
-        self.index += self.batch_size
-        images = self.images[batch]
-        if self.hflip:
-            flip = np.random.rand(len(images)) < 0.5
-            images = np.where(flip[:, None, None, None], images[..., ::-1], images)
-        return images, self.labels[batch]
+    def __iter__(self) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        order = (
+            np.random.permutation(len(self.images)) if self.shuffle else np.arange(len(self.images))
+        )
+        for start in range(0, len(self) * self.batch_size, self.batch_size):
+            batch = order[start : start + self.batch_size]
+            images = self.images[batch]
+            if self.hflip:
+                flip = np.random.rand(len(images)) < 0.5
+                images = np.where(flip[:, None, None, None], images[..., ::-1], images)
+            yield images, self.labels[batch]
 
 
 class MNISTLoader(BaseDataloader):

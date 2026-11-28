@@ -6,8 +6,9 @@ from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters, safe_load
 from tinygrad.tensor import Tensor as T
 
+from tinyflow.dataloader import BaseDataloader
 from tinyflow.losses import mse
-from tinyflow.nn import BaseNeuralNetwork
+from tinyflow.nn import BaseNeuralNetwork, GuidedVelocity, UNet
 from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, WarmupScheduler
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
@@ -131,6 +132,58 @@ def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_p
     assert not np.allclose(ema, raw)
 
 
+def test_nested_ema_weights_keep_the_raw_weights():
+    trainer = make_trainer(ema_decay=0.9)
+    with Context(TRAINING=1):
+        trainer.epoch(0)
+    raw = trainer.model.linear.weight.numpy().copy()
+
+    with trainer.ema_weights():
+        with trainer.ema_weights():
+            pass
+        assert not np.allclose(trainer.model.linear.weight.numpy(), raw)
+
+    assert np.allclose(trainer.model.linear.weight.numpy(), raw)
+
+
+def test_resume_from_state_gives_the_same_run(tmp_path, monkeypatch):
+    """Training 2 epochs, saving the state and training 2 more matches 4 epochs in one run."""
+    monkeypatch.setattr("tinyflow.trainer.mlflow.log_metrics", lambda *args, **kwargs: None)
+    state = str(tmp_path / "state.safetensors")
+
+    def trainer_for(seed: int) -> BaseTrainer:
+        T.manual_seed(seed)
+        np.random.seed(seed)
+        images = np.random.RandomState(0).rand(12, 1, 2, 2).astype(np.float32)
+        trainer = make_trainer(lr_scheduler_gamma=0.9, ema_decay=0.9)
+        trainer.dataloader = BaseDataloader(images, np.zeros(12), batch_size=4, hflip=True)
+        trainer.model.linear.weight.assign(
+            T(np.random.RandomState(1).rand(4, 5).astype(np.float32))
+        )
+        trainer.num_epochs = 4
+        return trainer
+
+    def result(trainer: BaseTrainer) -> tuple[np.ndarray, np.ndarray]:
+        raw = trainer.model.linear.weight.numpy().copy()
+        with trainer.ema_weights():
+            return raw, trainer.model.linear.weight.numpy().copy()
+
+    full = trainer_for(0)
+    full.train()
+
+    first = trainer_for(0)
+    first.num_epochs = 2
+    first.train()
+    first.save_state(state, epochs_done=2)
+
+    resumed = trainer_for(123)
+    resumed.train(start_epoch=resumed.load_state(state))
+
+    for a, b in zip(result(full), result(resumed), strict=True):
+        assert np.allclose(a, b, atol=1e-6)
+    assert resumed.global_step == full.global_step
+
+
 def test_clip_grad_norm_scales_only_large_gradients():
     a, b = T.zeros(2), T.zeros(1)
     a.grad, b.grad = T([3.0, 0.0]), T([4.0])
@@ -182,3 +235,47 @@ def test_ot_pair_finds_the_cheapest_permutation():
     assert sorted(map(tuple, paired.reshape(5, -1).round(5))) == sorted(
         map(tuple, x_0.reshape(5, -1).round(5))
     )
+
+
+class LabeledBatches:
+    """10 labeled 8x8 images in batches of 4."""
+
+    def __init__(self):
+        self.images = np.random.rand(10, 1, 8, 8).astype(np.float32)
+        self.labels = np.arange(10) % 3
+
+    def __len__(self):
+        return 3
+
+    def __iter__(self):
+        return iter([(self.images[i : i + 4], self.labels[i : i + 4]) for i in range(0, 10, 4)])
+
+
+def test_class_conditional_epoch_trains_the_class_embedding():
+    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
+    optim = Adam(get_parameters(model), lr=0.01)
+    trainer = BaseTrainer(
+        model=model,
+        dataloader=LabeledBatches(),
+        optim=optim,
+        loss_fn=mse,
+        path=AffinePath(LinearScheduler()),
+        time_sampler=UniformTimeSampler(),
+    )
+    before = model.class_embed.weight.numpy().copy()
+
+    with Context(TRAINING=1):
+        losses = [trainer.epoch(i) for i in range(3)]
+
+    assert np.isfinite(losses).all()
+    assert not np.allclose(before, model.class_embed.weight.numpy())
+
+
+def test_guidance_mixes_conditional_and_unconditional_velocity():
+    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
+    x, t, y = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 2])
+    v_y, v_none = model(x, t, y).numpy(), model(x, t).numpy()
+
+    for scale in [0.0, 1.0, 2.5]:
+        guided = GuidedVelocity(model, y, scale)(x, t).numpy()
+        np.testing.assert_allclose(guided, v_none + scale * (v_y - v_none), atol=1e-5)
