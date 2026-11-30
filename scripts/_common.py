@@ -49,10 +49,12 @@ def create_model(cfg: DictConfig):
             channels=list(cfg.model.channels),
             blocks_per_level=cfg.model.blocks_per_level,
             attention_resolutions=list(cfg.model.attention_resolutions),
+            num_heads=cfg.model.get("num_heads", 4),
             time_embed_dim=cfg.model.time_embed_dim,
             dropout=cfg.model.get("dropout", 0.0),
             num_classes=cfg.model.get("num_classes", 0),
-            adaptive_norm=cfg.model.get("adaptive_norm", False),
+            adaptive_norm=cfg.model.get("adaptive_norm", True),
+            zero_init=cfg.model.get("zero_init", True),
         )
 
     raise ValueError(f"Unknown model type: {model_type} with dataset type: {dataset_type}")

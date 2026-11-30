@@ -3,9 +3,11 @@
 model:
   name: "unet"
   type: "unet"
-  channels: [32, 64, 128, 256, 512]  # encoder levels, then the bottleneck
+  channels: [32, 64, 128, 128]  # resolution levels (32->16->8->4 or 28->14->7->3)
   blocks_per_level: 1
-  attention_resolutions: []
+  attention_resolutions: []  # bottleneck always includes self-attention
+  num_heads: 4
   time_embed_dim: 64
-  dropout: 0.0  # in every conv block, training only
+  dropout: 0.0  # in every ResBlock, training only
   num_classes: 0  # 10 for class-conditional generation (CIFAR-10, MNIST)
+  adaptive_norm: true  # AdaGN between conv1 and conv2 in every ResBlock

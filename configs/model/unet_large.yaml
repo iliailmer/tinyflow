@@ -3,9 +3,11 @@
 model:
   name: "unet_large"
   type: "unet"
-  channels: [48, 96, 192, 384, 768]  # encoder levels, then the bottleneck
-  blocks_per_level: 2
-  attention_resolutions: [4, 8]  # feature map sizes with self-attention
+  channels: [64, 128, 192, 384]  # ~25.8M params, 223 ms/step at batch 64 (avoids 256-ch 4x4 cliff)
+  blocks_per_level: 1
+  attention_resolutions: [16, 8]  # encoder + decoder self-attention (plus 4x4 bottleneck)
+  num_heads: 4
   time_embed_dim: 96
-  dropout: 0.0  # in every conv block, training only
+  dropout: 0.0  # in every ResBlock, training only
   num_classes: 0  # 10 for class-conditional generation (CIFAR-10, MNIST)
+  adaptive_norm: true  # AdaGN between conv1 and conv2 in every ResBlock
