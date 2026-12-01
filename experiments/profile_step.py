@@ -32,7 +32,7 @@ from tinyflow.nn_utils.conv import Downsample, Upsample
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
-from tinyflow.trainer import BaseTrainer
+from tinyflow.trainer import Trainer
 
 IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -59,9 +59,8 @@ def make_trainer(args):
         adaptive_norm=m.get("adaptive_norm", True),
         zero_init=m.get("zero_init", True),
     )
-    trainer = BaseTrainer(
+    trainer = Trainer(
         model=model,
-        dataloader=[],  # pyright: ignore
         optim=Adam(get_parameters(model), lr=1e-4),
         loss_fn=mse,
         path=AffinePath(LinearScheduler()),
@@ -84,13 +83,13 @@ def inputs(trainer, shape):
     return x, t, x_0, y
 
 
-def gpu_pass(step, trainer, shape):
+def gpu_pass(trainer: Trainer, shape, *, jit: bool):
     """Run one step with per-kernel GPU timing; return GPU seconds, FLOPs, bytes, DEBUG=2 output."""
     batch = inputs(trainer, shape)
     GlobalCounters.reset()
     out = io.StringIO()
     with Context(DEBUG=2), contextlib.redirect_stdout(out):
-        step(*batch).item()
+        trainer.step(*batch, jit=jit).item()
     return (
         GlobalCounters.time_sum_s,
         GlobalCounters.global_ops,
@@ -225,15 +224,15 @@ def main():
     trainer, shape, n_params = make_trainer(args)
     with Context(TRAINING=1):
         for _ in range(3):  # JIT capture
-            trainer._jit_train_step(*inputs(trainer, shape)).item()
+            trainer.step(*inputs(trainer, shape), jit=True).item()
         walls = []
         for _ in range(args.steps):
             batch = inputs(trainer, shape)
             start = time.perf_counter()
-            trainer._jit_train_step(*batch).item()
+            trainer.step(*batch, jit=True).item()
             walls.append(time.perf_counter() - start)
-        gpu_s, ops, mem, _ = gpu_pass(trainer._jit_train_step, trainer, shape)
-        _, _, _, kernel_output = gpu_pass(trainer._train_step, trainer, shape)
+        gpu_s, ops, mem, _ = gpu_pass(trainer, shape, jit=True)
+        _, _, _, kernel_output = gpu_pass(trainer, shape, jit=False)
 
     wall = statistics.median(walls)
     name = " ".join([args.model_config, *args.set])

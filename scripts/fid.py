@@ -38,7 +38,6 @@ def sample(args):
 
     from tinyflow.nn import GuidedVelocity
     from tinyflow.solver import uniform_time_grid
-    from tinyflow.trainer import BaseTrainer
     from tinyflow.utils import to_display
 
     model_cfg = OmegaConf.load(f"configs/model/{args.model_config}.yaml").model
@@ -46,7 +45,7 @@ def sample(args):
         {"model": model_cfg, "dataset": {"name": args.dataset}, "solver": {"type": args.solver}}
     )
     model = create_model(cfg)
-    BaseTrainer.load_model(model, args.weights)
+    model.load_weights(args.weights)
     guided = (
         GuidedVelocity(
             model, T.zeros(max(1, min(args.batch_size, args.n)), dtype="int32"), args.guidance

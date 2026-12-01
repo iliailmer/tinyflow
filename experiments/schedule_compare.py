@@ -34,7 +34,6 @@ from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
 from tinyflow.nn import UNet
-from tinyflow.trainer import BaseTrainer
 from tinyflow.utils import preprocess_time
 
 plt.style.use("ggplot")
@@ -90,7 +89,7 @@ def main():
         raise FileNotFoundError(f"Model file not found: {args.model_path}")
 
     model = UNet(in_channels=1, image_size=28)
-    BaseTrainer.load_model(model, args.model_path)
+    model.load_weights(args.model_path)
     TRAINING.value = 0
 
     mlflow.set_experiment(args.experiment)

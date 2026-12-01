@@ -41,7 +41,6 @@ from tqdm import tqdm
 
 from tinyflow.nn import GuidedVelocity
 from tinyflow.solver import uniform_time_grid
-from tinyflow.trainer import BaseTrainer
 from tinyflow.utils import solve_with_snapshots, to_display
 
 plt.style.use("ggplot")
@@ -208,7 +207,7 @@ def run_image_generation(cfg: DictConfig, animated: bool):
 
     print(f"\nLoading model from {model_path}...")
     model = create_model(cfg)
-    BaseTrainer.load_model(model, model_path)
+    model.load_weights(model_path)
 
     # Note: Scheduler/path not needed at generation time - the model has already
     # learned the velocity field during training
@@ -336,7 +335,7 @@ def run_moons_generation(cfg: DictConfig, animated: bool):
 
     print(f"\nLoading model from {model_path}...")
     model = create_model(cfg)
-    BaseTrainer.load_model(model, model_path)
+    model.load_weights(model_path)
 
     # Note: Scheduler/path not needed at generation time - the model has already
     # learned the velocity field during training

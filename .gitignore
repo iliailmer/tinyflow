@@ -18,6 +18,7 @@ outputs
 !README.md
 !CLAUDE.md
 !AGENTS.md
+!CONTEXT.md
 
 weights/
 .tasklist
