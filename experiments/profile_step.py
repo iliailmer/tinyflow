@@ -16,6 +16,7 @@ import re
 import statistics
 import time
 
+import numpy as np
 from omegaconf import OmegaConf
 from tinygrad.device import Device
 from tinygrad.engine.jit import TinyJit
@@ -27,6 +28,7 @@ from tinygrad.tensor import Tensor as T
 from tinyflow.losses import mse
 from tinyflow.nn import UNet
 from tinyflow.nn_utils.attention import SelfAttention
+from tinyflow.nn_utils.conv import Downsample, Upsample
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
@@ -50,10 +52,12 @@ def make_trainer(args):
         channels=list(m.channels),
         blocks_per_level=m.blocks_per_level,
         attention_resolutions=list(m.attention_resolutions),
+        num_heads=m.get("num_heads", 4),
         time_embed_dim=m.time_embed_dim,
         dropout=m.get("dropout", 0.0),
         num_classes=m.get("num_classes", 0),
-        adaptive_norm=m.get("adaptive_norm", False),
+        adaptive_norm=m.get("adaptive_norm", True),
+        zero_init=m.get("zero_init", True),
     )
     trainer = BaseTrainer(
         model=model,
@@ -73,7 +77,7 @@ def inputs(trainer, shape):
     t = trainer.time_sampler.sample(shape[0], 1).realize()
     x_0 = T.randn(*shape).realize()
     y = (
-        (T.arange(shape[0], dtype="int32") % trainer.num_classes).realize()
+        T(np.arange(shape[0], dtype=np.int32) % trainer.num_classes).realize()
         if trainer.num_classes
         else None
     )
@@ -113,25 +117,37 @@ def top_kernels(debug_output: str, n: int):
     return rows[:n], sum(r[0] for r in rows), kinds
 
 
+NO_TIME_BLOCKS = (SelfAttention, Downsample, Upsample)
+
+
 class Recorder:
     """Stands in for a UNet block and records the block's input shape."""
 
     def __init__(self, name, block, records):
         self.name, self.block, self.records = name, block, records
 
-    def __call__(self, h, t_emb=None):
+    def __call__(self, h, *args):
+        no_time = isinstance(self.block, NO_TIME_BLOCKS)
+        t_emb = None if no_time or not args else args[0]
         self.records.append(
             (self.name, self.block, h.shape, None if t_emb is None else t_emb.shape)
         )
-        return self.block(h) if isinstance(self.block, SelfAttention) else self.block(h, t_emb)
+        return self.block(h) if isinstance(self.block, SelfAttention) else self.block(h, *args)
 
 
 def block_inputs(model: UNet, shape) -> list:
     """(name, block, input shape, time vector shape) of each UNet block, in call order."""
     records = []
-    groups = [(f"enc{i}", blocks) for i, blocks in enumerate(model.encoder)]
-    groups += [("mid", model.bottleneck)]
-    groups += [(f"dec{i}", blocks) for i, blocks in enumerate(model.decoder)]
+    groups = []
+    for i, stages in enumerate(model.encoder):
+        for j, blocks in enumerate(stages):
+            groups.append((f"enc{i}.{j}", blocks))
+    groups.append(("down", model.downsamples))
+    groups.append(("mid", model.bottleneck))
+    for i, stages in enumerate(model.decoder):
+        for j, blocks in enumerate(stages):
+            groups.append((f"dec{i}.{j}", blocks))
+    groups.append(("up", model.upsamples))
     originals = [list(blocks) for _, blocks in groups]
     for prefix, blocks in groups:
         blocks[:] = [Recorder(f"{prefix}.{j}", b, records) for j, b in enumerate(blocks)]
@@ -144,11 +160,11 @@ def block_inputs(model: UNet, shape) -> list:
 def time_block(block, x_shape, t_shape, repeats: int):
     """Median seconds and FLOPs of forward + backward of one block (input and weight gradients)."""
     params = get_parameters(block)
-    attention = isinstance(block, SelfAttention)
+    no_time = isinstance(block, NO_TIME_BLOCKS)
 
     @TinyJit
     def forward_backward(x, t_emb):
-        out = block(x) if attention else block(x, t_emb)
+        out = block(x) if no_time else block(x, t_emb)
         loss = out.square().mean()
         return loss.realize(*loss.gradient(x, *params))
 

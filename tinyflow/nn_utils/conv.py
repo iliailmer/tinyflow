@@ -1,119 +1,109 @@
 from tinygrad import nn
+from tinygrad.tensor import Tensor
 
 
-def _norm_act(block, out, t_emb):
-    """GroupNorm and Swish, conditioned on the time vector as set by adaptive_norm."""
-    if block.time_proj is None:
-        return block.norm(out).swish()
-    assert t_emb is not None, "this block was built with time_dim and needs t_emb"
-    emb = block.time_proj(t_emb.swish() if block.adaptive_norm else t_emb)
-    emb = emb.reshape(out.shape[0], -1, 1, 1)
-    if block.adaptive_norm:
-        scale, shift = emb.chunk(2, dim=1)
-        return (block.norm(out) * (1 + scale) + shift).swish()
-    return block.norm(out + emb).swish()
+def num_groups_for(channels: int, max_groups: int = 32) -> int:
+    """Largest GroupNorm group count <= max_groups that divides channels."""
+    for g in range(min(max_groups, channels), 0, -1):
+        if channels % g == 0:
+            return g
+    return 1
 
 
-class ConvBlock:
+def zero_init_conv(conv: nn.Conv2d) -> nn.Conv2d:
+    """Zero-initialize a Conv2d layer's weight and bias in place."""
+    conv.weight = Tensor.zeros(*conv.weight.shape)
+    if conv.bias is not None:
+        conv.bias = Tensor.zeros(*conv.bias.shape)
+    return conv
+
+
+class ResBlock:
     """
-    Residual ConvBlock: Conv -> GroupNorm -> Swish with residual connection.
+    Pre-activation 2-conv residual block (ADM / DDPM style).
 
-    With time_dim set, a linear projection of the time vector is added to the
-    conv output, one value per channel. With adaptive_norm, the projection instead
-    gives a scale and a shift per channel after the GroupNorm (AdaGN, as in ADM).
-    dropout applies in training only.
+    GN -> Swish -> Conv1 -> GN (+ AdaGN scale/shift) -> Swish -> Dropout -> Conv2 + skip.
+    Because AdaGN sits between conv1 and conv2, conv2 spatially integrates the conditioned
+    features; zero-initializing conv2 keeps deep stacks at identity at step 0.
     """
 
     def __init__(
         self,
-        in_channels,
-        out_channels,
-        kernel_size=3,
-        stride=1,
-        padding=1,
-        num_groups=8,
+        in_channels: int,
+        out_channels: int,
         time_dim: int | None = None,
         dropout: float = 0.0,
-        adaptive_norm: bool = False,
+        adaptive_norm: bool = True,
+        zero_init: bool = True,
+        max_groups: int = 32,
     ):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.adaptive_norm = adaptive_norm
-        proj_dim = 2 * out_channels if adaptive_norm else out_channels
-        self.time_proj = nn.Linear(time_dim, proj_dim) if time_dim else None
         self.dropout = dropout
 
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding)
-        self.norm = nn.GroupNorm(num_groups, out_channels)
-
-        # Projection for residual if channel dimensions don't match
-        self.use_projection = in_channels != out_channels
-        if self.use_projection:
-            self.projection = nn.Conv2d(in_channels, out_channels, kernel_size=1)
-
-    def __call__(self, x, t_emb=None):
-        residual = x
-
-        out = _norm_act(self, self.conv(x), t_emb).dropout(self.dropout)
-
-        # Residual connection
-        if self.use_projection:
-            residual = self.projection(residual)
-
-        return out + residual
-
-
-class ConvTransposeBlock:
-    """Residual ConvTransposeBlock: ConvTranspose -> GroupNorm -> Swish; time_dim and adaptive_norm as in ConvBlock."""
-
-    def __init__(
-        self,
-        in_channels,
-        out_channels,
-        kernel_size=3,
-        stride=2,
-        padding=1,
-        output_padding=1,
-        num_groups=8,
-        time_dim: int | None = None,
-        dropout: float = 0.0,
-        adaptive_norm: bool = False,
-    ):
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.adaptive_norm = adaptive_norm
+        self.norm1 = nn.GroupNorm(num_groups_for(in_channels, max_groups), in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.norm2 = nn.GroupNorm(num_groups_for(out_channels, max_groups), out_channels)
         proj_dim = 2 * out_channels if adaptive_norm else out_channels
         self.time_proj = nn.Linear(time_dim, proj_dim) if time_dim else None
-        self.dropout = dropout
-
-        self.conv = nn.ConvTranspose2d(
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-            padding,
-            output_padding=output_padding,
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+        if zero_init:
+            zero_init_conv(self.conv2)
+        self.skip_proj = (
+            nn.Conv2d(in_channels, out_channels, kernel_size=1)
+            if in_channels != out_channels
+            else None
         )
-        self.norm = nn.GroupNorm(num_groups, out_channels)
 
-        # Projection for residual - upsample using ConvTranspose2d
-        self.use_projection = in_channels != out_channels or stride != 1
-        if self.use_projection:
-            self.projection = nn.ConvTranspose2d(
-                in_channels,
-                out_channels,
-                kernel_size=1,
-                stride=stride,
-                output_padding=output_padding,
+    def __call__(self, x: Tensor, t_emb: Tensor | None = None) -> Tensor:
+        h = self.conv1(self.norm1(x).swish())
+        h = self.norm2(h)
+        if self.time_proj is not None:
+            assert t_emb is not None, "this block was built with time_dim and needs t_emb"
+            emb = self.time_proj(t_emb.swish()).reshape(h.shape[0], -1, 1, 1)
+            if self.adaptive_norm:
+                scale, shift = emb.chunk(2, dim=1)
+                h = h * (1 + scale) + shift
+            else:
+                h = h + emb
+        h = self.conv2(h.swish().dropout(self.dropout))
+        skip = self.skip_proj(x) if self.skip_proj is not None else x
+        return h + skip
+
+
+class Downsample:
+    """Learnable 2x spatial downsampling via strided 3x3 convolution."""
+
+    def __init__(self, channels: int):
+        self.in_channels = channels
+        self.out_channels = channels
+        self.conv = nn.Conv2d(channels, channels, kernel_size=3, stride=2, padding=1)
+
+    def __call__(self, x: Tensor) -> Tensor:
+        return self.conv(x)
+
+
+class Upsample:
+    """Nearest-neighbor spatial upsampling followed by a 3x3 convolution (no checkerboard artifacts)."""
+
+    def __init__(self, channels: int):
+        self.in_channels = channels
+        self.out_channels = channels
+        self.conv = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+
+    def __call__(self, x: Tensor, size: tuple[int, int] | None = None) -> Tensor:
+        B, C, H, W = x.shape
+        target = (int(H) * 2, int(W) * 2) if size is None else size
+        if target == (int(H) * 2, int(W) * 2):
+            # contiguous_backward prevents conv2d backward from fusing with expand's 2x2 sum-reduce
+            x = (
+                x.reshape(B, C, H, 1, W, 1)
+                .expand(B, C, H, 2, W, 2)
+                .reshape(B, C, H * 2, W * 2)
+                .contiguous()
+                .contiguous_backward()
             )
-
-    def __call__(self, x, t_emb=None):
-        residual = x
-
-        out = _norm_act(self, self.conv(x), t_emb).dropout(self.dropout)
-
-        # Residual connection (upsample residual if needed)
-        if self.use_projection:
-            residual = self.projection(residual)
-
-        return out + residual
+        else:
+            x = x.interpolate(target, mode="nearest").contiguous().contiguous_backward()
+        return self.conv(x)

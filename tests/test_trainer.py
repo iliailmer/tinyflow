@@ -272,7 +272,7 @@ def test_class_conditional_epoch_trains_the_class_embedding():
 
 
 def test_guidance_mixes_conditional_and_unconditional_velocity():
-    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
+    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3, zero_init=False)
     x, t, y = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 2])
     v_y, v_none = model(x, t, y).numpy(), model(x, t).numpy()
 
@@ -285,7 +285,7 @@ def test_guidance_short_circuits_and_updates_labels():
     from tinyflow.solver import Heun, uniform_time_grid
     from tinyflow.utils import preprocess_time
 
-    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3)
+    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3, zero_init=False)
     seen_batches = []
     orig_call = UNet.__call__
 

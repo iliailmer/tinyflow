@@ -12,12 +12,15 @@ class SelfAttention:
     generating coherent natural images like CIFAR-10.
     """
 
-    def __init__(self, channels: int, num_heads: int = 8, num_groups: int = 8):
+    def __init__(
+        self, channels: int, num_heads: int = 8, num_groups: int = 8, zero_init: bool = False
+    ):
         """
         Args:
             channels: Number of input channels
             num_heads: Number of attention heads
             num_groups: Number of groups for GroupNorm
+            zero_init: Zero-initialize output projection so attention starts as identity
         """
         self.channels = channels
         self.num_heads = num_heads
@@ -32,6 +35,10 @@ class SelfAttention:
 
         # Output projection
         self.proj = nn.Conv2d(channels, channels, kernel_size=1)
+        if zero_init:
+            self.proj.weight = Tensor.zeros(*self.proj.weight.shape)
+            if self.proj.bias is not None:
+                self.proj.bias = Tensor.zeros(*self.proj.bias.shape)
 
     def __call__(self, x: Tensor) -> Tensor:
         """

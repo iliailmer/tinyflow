@@ -1,12 +1,17 @@
 from collections.abc import Sequence
-from typing import cast
 
 from loguru import logger
 from tinygrad import nn
 from tinygrad.tensor import Tensor
 
 from tinyflow.nn_utils.attention import SelfAttention
-from tinyflow.nn_utils.conv import ConvBlock, ConvTransposeBlock
+from tinyflow.nn_utils.conv import (
+    Downsample,
+    ResBlock,
+    Upsample,
+    num_groups_for,
+    zero_init_conv,
+)
 from tinyflow.nn_utils.time_embedding import SinusoidalTimeEmbedding, TimeEmbedding
 
 
@@ -77,28 +82,27 @@ class MLPNetwork(BaseNeuralNetwork):
 
 class UNet(BaseNeuralNetwork):
     """
-    U-Net velocity model for square images.
+    ADM / DDPM-style U-Net velocity model for square images.
 
-    channels[:-1] are the widths of the encoder levels and channels[-1] is the
-    width of the bottleneck. The image size is halved between levels. The decoder
-    mirrors the encoder and takes a skip connection from each level.
+    Uses pre-activation 2-conv ResBlocks with AdaGN between conv1 and conv2, zero-initialized
+    residual outputs and output head, strided-conv downsampling, nearest-upsample + 3x3 conv
+    upsampling, per-block skip connections, and self-attention in encoder, bottleneck, and decoder.
 
     Args:
         in_channels: Number of image channels
         out_channels: Number of output channels, in_channels if None
         image_size: Height and width of the input images
-        channels: Widths of the encoder levels, then the bottleneck
-        blocks_per_level: Conv blocks at each level
-        attention_resolutions: Feature map sizes that get self-attention, in the
-            bottleneck and the decoder
+        channels: Channel widths at each resolution level (halved between consecutive levels)
+        blocks_per_level: ResBlocks per encoder level (decoder uses blocks_per_level + 1)
+        attention_resolutions: Spatial sizes that get self-attention in encoder and decoder
+            (the bottleneck always includes self-attention)
         num_heads: Attention heads
-        time_embed_dim: Dimension of the sinusoidal time embedding. An MLP maps it to a
-            time vector of 4 times this size, which is added in every conv block.
-        dropout: Dropout probability in every conv block, in training only
+        time_embed_dim: Dimension of the sinusoidal time embedding (MLP maps it to 4x)
+        dropout: Dropout probability in every ResBlock, in training only
         num_classes: With num_classes > 0 the model also takes a class label y. Label
             num_classes means "no class" and gives the unconditional velocity.
-        adaptive_norm: Condition the conv blocks by a scale and a shift after the
-            GroupNorm (AdaGN) instead of a bias before it
+        adaptive_norm: Condition ResBlocks via scale and shift after norm2 (AdaGN) instead of shift
+        zero_init: Zero-initialize residual conv2, attention output proj, and final output conv
     """
 
     def __init__(
@@ -106,18 +110,17 @@ class UNet(BaseNeuralNetwork):
         in_channels: int = 1,
         out_channels: int | None = None,
         image_size: int = 28,
-        channels: Sequence[int] = (32, 64, 128, 256, 512),
+        channels: Sequence[int] = (32, 64, 128, 256),
         blocks_per_level: int = 1,
         attention_resolutions: Sequence[int] = (),
         num_heads: int = 4,
         time_embed_dim: int = 64,
         dropout: float = 0.0,
         num_classes: int = 0,
-        adaptive_norm: bool = False,
+        adaptive_norm: bool = True,
+        zero_init: bool = True,
     ):
         super().__init__()
-        *level_channels, bottleneck_channels = channels
-        sizes = [image_size // 2**i for i in range(len(level_channels))]
         time_dim = 4 * time_embed_dim
         self.time_embed = SinusoidalTimeEmbedding(time_embed_dim)
         self.time_mlp = [nn.Linear(time_embed_dim, time_dim), nn.Linear(time_dim, time_dim)]
@@ -125,45 +128,72 @@ class UNet(BaseNeuralNetwork):
         if num_classes:
             self.class_embed = nn.Embedding(num_classes + 1, time_dim)
 
-        block_args = {"time_dim": time_dim, "dropout": dropout, "adaptive_norm": adaptive_norm}
+        block_args = {
+            "time_dim": time_dim,
+            "dropout": dropout,
+            "adaptive_norm": adaptive_norm,
+            "zero_init": zero_init,
+        }
 
-        def blocks(c_in: int, c_out: int, count: int) -> list:
-            return [ConvBlock(c_in if i == 0 else c_out, c_out, **block_args) for i in range(count)]
+        def maybe_attn(c: int, size: int) -> list:
+            if size not in attention_resolutions:
+                return []
+            return [
+                SelfAttention(
+                    c, num_heads=num_heads, num_groups=num_groups_for(c), zero_init=zero_init
+                )
+            ]
 
-        def attention(c: int, size: int) -> list:
-            return [SelfAttention(c, num_heads=num_heads)] if size in attention_resolutions else []
+        self.in_conv = nn.Conv2d(in_channels, channels[0], kernel_size=3, padding=1)
+        c_prev = channels[0]
+        skip_channels = [c_prev]
 
-        self.encoder = []
-        c_prev = in_channels
-        for c in level_channels:
-            self.encoder.append(blocks(c_prev, c, blocks_per_level))
-            c_prev = c
+        self.encoder: list[list[list]] = []
+        self.downsamples: list[Downsample] = []
+        level_sizes: list[int] = []
+        size = image_size
+        for level, c in enumerate(channels):
+            level_sizes.append(size)
+            stages = []
+            for _ in range(blocks_per_level):
+                stages.append([ResBlock(c_prev, c, **block_args), *maybe_attn(c, size)])
+                c_prev = c
+                skip_channels.append(c_prev)
+            self.encoder.append(stages)
+            if level < len(channels) - 1:
+                self.downsamples.append(Downsample(c_prev))
+                skip_channels.append(c_prev)
+                size //= 2
 
-        self.bottleneck = blocks(c_prev, bottleneck_channels, blocks_per_level)
-        self.bottleneck += attention(bottleneck_channels, sizes[-1])
-        c_prev = bottleneck_channels
+        self.bottleneck = [
+            ResBlock(c_prev, c_prev, **block_args),
+            SelfAttention(
+                c_prev, num_heads=num_heads, num_groups=num_groups_for(c_prev), zero_init=zero_init
+            ),
+            ResBlock(c_prev, c_prev, **block_args),
+        ]
 
-        self.decoder = []
-        for level in reversed(range(len(level_channels))):
-            c = level_channels[level]
-            if level == 0:
-                level_blocks = [
-                    ConvTransposeBlock(
-                        c_prev + c, c, stride=1, padding=1, output_padding=0, **block_args
-                    )
-                ]
-                level_blocks += blocks(c, c, blocks_per_level - 1)
-            else:
-                out_size = sizes[level - 1]
-                output_padding = out_size - (2 * sizes[level] - 1)
-                level_blocks = [
-                    ConvTransposeBlock(c_prev + c, c, output_padding=output_padding, **block_args)
-                ]
-                level_blocks += blocks(c, c, blocks_per_level - 1) + attention(c, out_size)
-            self.decoder.append(level_blocks)
-            c_prev = c
+        self.decoder: list[list[list]] = []
+        self.upsamples: list[Upsample] = []
+        for level, (c, dec_size) in enumerate(
+            zip(reversed(channels), reversed(level_sizes), strict=True)
+        ):
+            stages = []
+            for _ in range(blocks_per_level + 1):
+                skip_c = skip_channels.pop()
+                stages.append(
+                    [ResBlock(c_prev + skip_c, c, **block_args), *maybe_attn(c, dec_size)]
+                )
+                c_prev = c
+            self.decoder.append(stages)
+            if level < len(channels) - 1:
+                self.upsamples.append(Upsample(c_prev))
 
-        self.final_layer = nn.Conv2d(c_prev, out_channels or in_channels, kernel_size=1)
+        assert not skip_channels
+        self.out_norm = nn.GroupNorm(num_groups_for(c_prev), c_prev)
+        self.out_conv = nn.Conv2d(c_prev, out_channels or in_channels, kernel_size=3, padding=1)
+        if zero_init:
+            zero_init_conv(self.out_conv)
 
     def __call__(self, x: Tensor, t: Tensor, y: Tensor | None = None) -> Tensor:
         """
@@ -181,25 +211,31 @@ class UNet(BaseNeuralNetwork):
                 y = Tensor.full((x.shape[0],), self.num_classes, dtype="int32")
             t_emb = t_emb + self.class_embed(y)
 
-        def apply(level_blocks: list, h: Tensor) -> Tensor:
-            for block in level_blocks:
-                h = block(h) if isinstance(block, SelfAttention) else block(h, t_emb)
-            return h
+        h = self.in_conv(x)
+        skips: list[Tensor] = [h]
 
-        h = x
-        skips = []
-        for level, level_blocks in enumerate(self.encoder):
-            if level > 0:
-                h = cast(Tensor, h.max_pool2d((2, 2)))
-            h = apply(level_blocks, h)
-            skips.append(h)
+        for level, stages in enumerate(self.encoder):
+            for stage in stages:
+                for block in stage:
+                    h = block(h) if isinstance(block, SelfAttention) else block(h, t_emb)
+                skips.append(h)
+            if level < len(self.downsamples):
+                h = self.downsamples[level](h)
+                skips.append(h)
 
-        h = apply(self.bottleneck, h)
+        for block in self.bottleneck:
+            h = block(h) if isinstance(block, SelfAttention) else block(h, t_emb)
 
-        for level_blocks, skip in zip(self.decoder, reversed(skips), strict=True):
-            h = apply(level_blocks, h.cat(skip, dim=1))
+        for level, stages in enumerate(self.decoder):
+            for stage in stages:
+                h = h.cat(skips.pop(), dim=1)
+                for block in stage:
+                    h = block(h) if isinstance(block, SelfAttention) else block(h, t_emb)
+            if level < len(self.upsamples):
+                target_size = (int(skips[-1].shape[2]), int(skips[-1].shape[3]))
+                h = self.upsamples[level](h, target_size)
 
-        return self.final_layer(h)
+        return self.out_conv(self.out_norm(h).swish())
 
 
 class GuidedVelocity(BaseNeuralNetwork):
