@@ -17,7 +17,8 @@ from tinyflow.path.scheduler import (
     LinearVarPresScheduler,
     PolynomialScheduler,
 )
-from tinyflow.solver import DDIM, RK4, Euler, Heun, MidpointSolver
+from tinyflow.sampler import Sampler
+from tinyflow.solver import SOLVERS, ODESolver
 from tinyflow.time_sampler import (
     BaseTimeSampler,
     CosSampler,
@@ -25,7 +26,6 @@ from tinyflow.time_sampler import (
     ModeHeavyTailSampler,
     UniformTimeSampler,
 )
-from tinyflow.utils import preprocess_time
 
 IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
 
@@ -166,18 +166,19 @@ def create_lr_scheduler(cfg: DictConfig, optimizer, total_steps: int | None = No
     return base_scheduler
 
 
-def create_solver(cfg: DictConfig, model):
-    """Create ODE solver from config."""
+def get_solver_cls(cfg: DictConfig) -> type[ODESolver]:
+    """Return the ODE solver class from config."""
     solver_type = cfg.solver.type
-    if solver_type == "euler":
-        return Euler(model, preprocess_hook=preprocess_time)
-    if solver_type == "heun":
-        return Heun(model, preprocess_hook=preprocess_time)
-    if solver_type == "midpoint":
-        return MidpointSolver(model, preprocess_hook=preprocess_time)
-    if solver_type == "rk4":
-        return RK4(model, preprocess_hook=preprocess_time)
-    if solver_type == "ddim":
-        eta = cfg.solver.get("eta", 0.0)
-        return DDIM(model, preprocess_hook=preprocess_time, eta=eta)
-    raise ValueError(f"Unknown solver type: {solver_type}")
+    if solver_type not in SOLVERS:
+        raise ValueError(f"Unknown solver type: {solver_type}")
+    return SOLVERS[solver_type]
+
+
+def create_solver(cfg: DictConfig, model) -> ODESolver:
+    """Create ODE solver from config."""
+    return get_solver_cls(cfg)(model)
+
+
+def create_sampler(cfg: DictConfig, model, *, guidance_scale: float = 1.0) -> Sampler:
+    """Create high-level Sampler from config."""
+    return Sampler(model, get_solver_cls(cfg), guidance_scale=guidance_scale)

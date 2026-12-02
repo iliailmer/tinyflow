@@ -1,2 +1,0 @@
-type: ddim
-eta: 0.0  # only 0 (deterministic) is supported

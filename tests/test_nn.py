@@ -5,9 +5,10 @@ from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
-from tinyflow.nn import MLP, GuidedVelocity, NeuralNetwork, UNet
+from tinyflow.nn import MLP, NeuralNetwork, UNet
 from tinyflow.nn_utils.conv import ResBlock
 from tinyflow.nn_utils.time_embedding import SinusoidalTimeEmbedding
+from tinyflow.sampler import GuidedVelocity
 
 
 class TestMLP:

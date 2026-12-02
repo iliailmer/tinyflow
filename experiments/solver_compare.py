@@ -29,36 +29,24 @@ from _common import (
     make_grid,
     normalize_for_plot,
     save_grid_figure,
-    schedule_grid,
 )
 from loguru import logger
-from tinygrad.helpers import TRAINING
+from tinygrad.helpers import Context
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.nn import UNet
-from tinyflow.solver import RK4, Euler, Heun
-from tinyflow.utils import preprocess_time
+from tinyflow.solver import SOLVERS, power_time_grid
 
 plt.style.use("ggplot")
 mlflow.set_tracking_uri("sqlite:///mlflow.db")
 
 
 CONFIGS = [
-    ("euler_uniform", "Euler uniform", "euler", 1.0, 1),
-    ("euler_backloaded", "Euler back-loaded", "euler", None, 1),
-    ("heun_uniform", "Heun uniform", "heun", 1.0, 2),
-    ("rk4_uniform", "RK4 uniform", "rk4", 1.0, 4),
+    ("euler_uniform", "Euler uniform", "euler", 1.0),
+    ("euler_backloaded", "Euler back-loaded", "euler", None),
+    ("heun_uniform", "Heun uniform", "heun", 1.0),
+    ("rk4_uniform", "RK4 uniform", "rk4", 1.0),
 ]
-
-
-def make_solver(name: str, model):
-    if name == "euler":
-        return Euler(model, preprocess_hook=preprocess_time)
-    if name == "heun":
-        return Heun(model, preprocess_hook=preprocess_time)
-    if name == "rk4":
-        return RK4(model, preprocess_hook=preprocess_time)
-    raise ValueError(name)
 
 
 def make_combined_figure(results, nfes, path: str):
@@ -68,7 +56,7 @@ def make_combined_figure(results, nfes, path: str):
     if n_rows == 1:
         axes = axes[None, :]
     for r, nfe in enumerate(nfes):
-        for c, (key, label, _, _, _) in enumerate(CONFIGS):
+        for c, (key, label, _, _) in enumerate(CONFIGS):
             ax = axes[r, c]
             x_np = results.get((key, nfe))
             if x_np is None:
@@ -111,12 +99,11 @@ def main():
 
     model = UNet(in_channels=1, image_size=28)
     model.load_weights(args.model_path)
-    TRAINING.value = 0
 
     mlflow.set_experiment(args.experiment)
     results = {}
 
-    with mlflow.start_run(run_name=f"compare_p{args.p}") as parent:
+    with Context(TRAINING=0), mlflow.start_run(run_name=f"compare_p{args.p}") as parent:
         mlflow.set_tags({"kind": "solver_compare", "dataset": "mnist"})
         mlflow.log_params(
             {
@@ -129,17 +116,18 @@ def main():
         )
 
         for nfe in args.nfes:
-            for key, label, solver_name, default_p, evals_per_step in CONFIGS:
+            for key, label, solver_name, default_p in CONFIGS:
                 p_val = default_p if default_p is not None else args.p
-                N = nfe // evals_per_step
+                solver_cls = SOLVERS[solver_name]
+                N = nfe // solver_cls.nfe_per_step
                 if N < 1:
                     print(f"  skip {key} NFE={nfe}: would need N={N}")
                     continue
 
                 T.manual_seed(args.seed)
                 x0 = T.randn(args.n_samples, 1, 28, 28).realize()
-                solver = make_solver(solver_name, model)
-                ts = schedule_grid(N, p_val)
+                solver = solver_cls(model)
+                ts = power_time_grid(N, p_val)
 
                 with mlflow.start_run(run_name=f"{key}_NFE{nfe}", nested=True) as child:
                     mlflow.set_tags({"config": key, "kind": "solver_compare"})

@@ -31,12 +31,10 @@ REF_DIR = "dataset/fid_ref"
 
 
 def sample(args):
-    from _common import IMAGE_SHAPES, create_model, create_solver
+    from _common import IMAGE_SHAPES, create_model, create_sampler
     from omegaconf import OmegaConf
-    from tinygrad.helpers import Context
     from tinygrad.tensor import Tensor as T
 
-    from tinyflow.nn import GuidedVelocity
     from tinyflow.solver import uniform_time_grid
     from tinyflow.utils import to_display
 
@@ -46,14 +44,7 @@ def sample(args):
     )
     model = create_model(cfg)
     model.load_weights(args.weights)
-    guided = (
-        GuidedVelocity(
-            model, T.zeros(max(1, min(args.batch_size, args.n)), dtype="int32"), args.guidance
-        )
-        if model.num_classes
-        else None
-    )
-    solver = create_solver(cfg, guided or model)
+    sampler = create_sampler(cfg, model, guidance_scale=args.guidance)
     channels, size = IMAGE_SHAPES[args.dataset]
     value_range = args.value_range or OmegaConf.load(
         f"configs/dataset/{args.dataset}.yaml"
@@ -63,16 +54,15 @@ def sample(args):
 
     T.manual_seed(args.seed)
     batches = []
-    with Context(TRAINING=0):
-        for start in range(0, args.n, args.batch_size):
-            n = min(args.batch_size, args.n - start)
-            if guided is not None:
-                # The same number of samples for each class
-                guided.set_labels(T((start + np.arange(n)) % model.num_classes))
-            x = solver.solve(T.randn(n, channels, size, size), uniform_time_grid(args.steps))
-            images = to_display(x.numpy(), value_range)
-            batches.append((images * 255).round().astype(np.uint8))
-            print(f"{start + n}/{args.n}", flush=True)
+    done = 0
+    time_grid = uniform_time_grid(args.steps)
+    for x in sampler.sample_batches(
+        args.n, (channels, size, size), time_grid, batch_size=args.batch_size
+    ):
+        images = to_display(x.numpy(), value_range)
+        batches.append((images * 255).round().astype(np.uint8))
+        done += len(images)
+        print(f"{done}/{args.n}", flush=True)
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     np.savez_compressed(args.out, images=np.concatenate(batches), meta=json.dumps(vars(args)))

@@ -248,45 +248,6 @@ class UNet(BaseNeuralNetwork):
         return self.out_conv(self.out_norm(h).swish())
 
 
-class GuidedVelocity(BaseNeuralNetwork):
-    """
-    Classifier-free guidance for a class-conditional UNet, as an ODE right-hand side.
-
-    v = v_none + scale * (v_y - v_none). scale = 1 is the plain conditional model, and
-    scale = 0 the unconditional one (both run a single forward pass). For other scales,
-    both velocities come from one model call on a batch of twice the size.
-    """
-
-    def __init__(self, model: UNet, y: Tensor, scale: float):
-        if not model.num_classes:
-            raise ValueError("guidance needs a model with num_classes > 0")
-        self.model = model
-        self.scale = scale
-        self.y_cond = y.cast("int32").clone().realize()
-        self.y = self._pair_labels(self.y_cond).clone().realize()
-
-    def _pair_labels(self, y_cond: Tensor) -> Tensor:
-        return y_cond.cat(Tensor.full(y_cond.shape, self.model.num_classes, dtype="int32"))
-
-    def set_labels(self, y: Tensor) -> None:
-        """Update class labels, mutating buffers in place when the batch shape matches."""
-        y_cond = y.cast("int32")
-        if y_cond.shape == self.y_cond.shape:
-            self.y_cond.assign(y_cond).realize()
-            self.y.assign(self._pair_labels(self.y_cond)).realize()
-        else:
-            self.y_cond = y_cond.clone().realize()
-            self.y = self._pair_labels(self.y_cond).clone().realize()
-
-    def __call__(self, x: Tensor, t: Tensor) -> Tensor:
-        if self.scale == 1.0:
-            return self.model(x, t, self.y_cond)
-        if self.scale == 0.0:
-            return self.model(x, t)
-        v_y, v_none = self.model(x.cat(x), t.cat(t), self.y).chunk(2)
-        return v_none + self.scale * (v_y - v_none)
-
-
 MLP = MLPNetwork
 NeuralNetwork = MLPNetwork
 
