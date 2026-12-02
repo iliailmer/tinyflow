@@ -2,6 +2,7 @@ from collections.abc import Sequence
 
 from loguru import logger
 from tinygrad import nn
+from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load, safe_save
 from tinygrad.tensor import Tensor
 
 from tinyflow.nn_utils.attention import SelfAttention
@@ -18,6 +19,15 @@ from tinyflow.nn_utils.time_embedding import SinusoidalTimeEmbedding, TimeEmbedd
 class BaseNeuralNetwork:
     def __call__(self, x: Tensor, t: Tensor) -> Tensor:  # pyright: ignore
         raise NotImplementedError("Subclasses must implement __call__")
+
+    def save_weights(self, path: str) -> None:
+        """Save model parameters to a safetensors file."""
+        safe_save(get_state_dict(self), path)
+        logger.info(f"Model weights saved to: {path}")
+
+    def load_weights(self, path: str, strict: bool = True):
+        """Load model parameters from a safetensors file."""
+        return load_state_dict(self, safe_load(path), strict=strict)
 
 
 class MLPNetwork(BaseNeuralNetwork):

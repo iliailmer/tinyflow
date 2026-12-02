@@ -30,7 +30,6 @@ from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
 from tinyflow.nn import NeuralNetwork, UNet
-from tinyflow.trainer import BaseTrainer
 from tinyflow.utils import preprocess_time
 
 plt.style.use("ggplot")
@@ -87,7 +86,7 @@ def profile(
     preprocess = cfg["preprocess"]
 
     model = build_model(dataset, model_path)
-    BaseTrainer.load_model(model, model_path)
+    model.load_weights(model_path)
 
     TRAINING.value = 0
     shape = tuple([batch_size] + list(cfg["shape"]))

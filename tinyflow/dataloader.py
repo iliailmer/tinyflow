@@ -184,3 +184,22 @@ class CIFAR10Loader(BaseDataloader):
         super().__init__(
             images, np.array(all_labels), batch_size, shuffle, drop_last, value_range, hflip
         )
+
+
+class MoonsLoader:
+    """Generates fresh 2D two-moons batches on each pass."""
+
+    def __init__(self, n_samples: int = 500, noise: float = 0.01, steps_per_epoch: int = 1) -> None:
+        self.n_samples = n_samples
+        self.noise = noise
+        self.steps_per_epoch = steps_per_epoch
+
+    def __len__(self) -> int:
+        return self.steps_per_epoch
+
+    def __iter__(self) -> Iterator[tuple[np.ndarray, None]]:
+        from sklearn.datasets import make_moons
+
+        for _ in range(self.steps_per_epoch):
+            x, _ = make_moons(n_samples=self.n_samples, noise=self.noise)
+            yield np.asarray(x, dtype=np.float32), None

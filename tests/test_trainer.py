@@ -12,8 +12,10 @@ from tinyflow.nn import BaseNeuralNetwork, GuidedVelocity, UNet
 from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, WarmupScheduler
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
+from tinyflow.solver import Heun, uniform_time_grid
 from tinyflow.time_sampler import UniformTimeSampler
-from tinyflow.trainer import BaseTrainer, clip_grad_norm, ot_pair
+from tinyflow.trainer import Trainer, clip_grad_norm, ot_pair
+from tinyflow.utils import preprocess_time
 
 
 class TinyModel(BaseNeuralNetwork):
@@ -43,9 +45,8 @@ def make_trainer(lr_scheduler_gamma=None, **kwargs):
     lr_scheduler = None
     if lr_scheduler_gamma is not None:
         lr_scheduler = StepLRScheduler(optim, gamma=lr_scheduler_gamma, step_size=1)
-    return BaseTrainer(
+    return Trainer(
         model=model,
-        dataloader=Batches(),
         optim=optim,
         loss_fn=mse,
         path=AffinePath(LinearScheduler()),
@@ -56,39 +57,81 @@ def make_trainer(lr_scheduler_gamma=None, **kwargs):
 
 
 @pytest.mark.parametrize("accumulation_steps", [1, 2])
-def test_epoch_updates_the_model(accumulation_steps):
+def test_epoch_updates_model_and_global_step(accumulation_steps):
     trainer = make_trainer(gradient_accumulation_steps=accumulation_steps)
+    loader = Batches()
     before = trainer.model.linear.weight.numpy().copy()
 
     with Context(TRAINING=1):
-        losses = [trainer.epoch(i) for i in range(4)]
+        losses = [trainer.epoch(loader, i) for i in range(4)]
 
     assert np.isfinite(losses).all()
-    assert len(trainer._losses) == 12
+    assert len(trainer.losses) == 12
+    assert trainer.global_step == (12 // accumulation_steps)
     assert not np.allclose(before, trainer.model.linear.weight.numpy())
+
+
+def test_step_runs_with_and_without_jit():
+    trainer = make_trainer()
+    x = T.randn(4, 1, 2, 2).realize()
+    t = T.rand(4, 1).realize()
+    x_0 = T.randn(4, 1, 2, 2).realize()
+
+    with Context(TRAINING=1):
+        l_jit = trainer.step(x, t, x_0, jit=True).item()
+        l_direct = trainer.step(x, t, x_0, jit=False).item()
+
+    assert np.isfinite(l_jit) and np.isfinite(l_direct)
+
+
+def test_train_returns_history_and_invokes_on_epoch_end():
+    trainer = make_trainer(lr_scheduler_gamma=0.5)
+    seen = []
+
+    history = trainer.train(
+        Batches(), num_epochs=2, on_epoch_end=lambda ep, m: seen.append((ep, dict(m)))
+    )
+
+    assert len(history) == 2
+    assert [ep for ep, _ in seen] == [0, 1]
+    assert all("loss" in m and "learning_rate" in m for m in history)
+    assert seen[0][1] == history[0] and seen[1][1] == history[1]
+
+
+def test_model_save_and_load_weights(tmp_path):
+    src = TinyModel()
+    dst = TinyModel()
+    T.realize(*get_parameters(src), *get_parameters(dst))
+    path = str(tmp_path / "weights.safetensors")
+
+    src.save_weights(path)
+    dst.load_weights(path)
+    assert np.allclose(src.linear.weight.numpy(), dst.linear.weight.numpy())
 
 
 def test_lr_scheduler_changes_reach_the_compiled_step():
     """With the learning rate near 0 after the first steps, later epochs change nothing."""
     trainer = make_trainer(lr_scheduler_gamma=1e-9)
+    loader = Batches()
 
     with Context(TRAINING=1):
-        trainer.epoch(0)
+        trainer.epoch(loader, 0)
         after_first_epoch = trainer.model.linear.weight.numpy().copy()
-        trainer.epoch(1)
-        trainer.epoch(2)
+        trainer.epoch(loader, 1)
+        trainer.epoch(loader, 2)
 
     assert np.allclose(after_first_epoch, trainer.model.linear.weight.numpy())
 
 
 def test_ema_weights_are_swapped_in_and_restored():
     trainer = make_trainer(ema_decay=0.9)
+    loader = Batches()
     weight = trainer.model.linear.weight
     initial = weight.numpy().copy()
 
     with Context(TRAINING=1):
         for i in range(3):
-            trainer.epoch(i)
+            trainer.epoch(loader, i)
     raw = weight.numpy().copy()
 
     with trainer.ema_weights():
@@ -101,23 +144,20 @@ def test_ema_weights_are_swapped_in_and_restored():
     assert np.allclose(weight.numpy(), raw)
 
 
-def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr("tinyflow.trainer.mlflow.log_metrics", lambda *args, **kwargs: None)
-
+def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_path):
     def run(checkpoint_after: int | None):
         T.manual_seed(0)
         np.random.seed(0)
         trainer = make_trainer(ema_decay=0.9)
-        trainer.num_epochs = 4
 
-        def on_epoch_end(epoch_idx):
+        def on_epoch_end(epoch_idx, _metrics):
             if epoch_idx == checkpoint_after:
                 trainer.save_weights(str(tmp_path / "ckpt.safetensors"))
                 with trainer.ema_weights():
                     expected["ema"] = trainer.model.linear.weight.numpy().copy()
                 expected["raw"] = trainer.model.linear.weight.numpy().copy()
 
-        trainer.train(on_epoch_end=on_epoch_end)
+        trainer.train(Batches(), num_epochs=4, on_epoch_end=on_epoch_end)
         return trainer.model.linear.weight.numpy()
 
     expected = {}
@@ -135,7 +175,7 @@ def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_p
 def test_nested_ema_weights_keep_the_raw_weights():
     trainer = make_trainer(ema_decay=0.9)
     with Context(TRAINING=1):
-        trainer.epoch(0)
+        trainer.epoch(Batches(), 0)
     raw = trainer.model.linear.weight.numpy().copy()
 
     with trainer.ema_weights():
@@ -146,38 +186,35 @@ def test_nested_ema_weights_keep_the_raw_weights():
     assert np.allclose(trainer.model.linear.weight.numpy(), raw)
 
 
-def test_resume_from_state_gives_the_same_run(tmp_path, monkeypatch):
+def test_resume_from_state_gives_the_same_run(tmp_path):
     """Training 2 epochs, saving the state and training 2 more matches 4 epochs in one run."""
-    monkeypatch.setattr("tinyflow.trainer.mlflow.log_metrics", lambda *args, **kwargs: None)
     state = str(tmp_path / "state.safetensors")
 
-    def trainer_for(seed: int) -> BaseTrainer:
+    def setup(seed: int) -> tuple[Trainer, BaseDataloader]:
         T.manual_seed(seed)
         np.random.seed(seed)
         images = np.random.RandomState(0).rand(12, 1, 2, 2).astype(np.float32)
+        loader = BaseDataloader(images, np.zeros(12), batch_size=4, hflip=True)
         trainer = make_trainer(lr_scheduler_gamma=0.9, ema_decay=0.9)
-        trainer.dataloader = BaseDataloader(images, np.zeros(12), batch_size=4, hflip=True)
         trainer.model.linear.weight.assign(
             T(np.random.RandomState(1).rand(4, 5).astype(np.float32))
         )
-        trainer.num_epochs = 4
-        return trainer
+        return trainer, loader
 
-    def result(trainer: BaseTrainer) -> tuple[np.ndarray, np.ndarray]:
+    def result(trainer: Trainer) -> tuple[np.ndarray, np.ndarray]:
         raw = trainer.model.linear.weight.numpy().copy()
         with trainer.ema_weights():
             return raw, trainer.model.linear.weight.numpy().copy()
 
-    full = trainer_for(0)
-    full.train()
+    full, full_loader = setup(0)
+    full.train(full_loader, num_epochs=4)
 
-    first = trainer_for(0)
-    first.num_epochs = 2
-    first.train()
+    first, first_loader = setup(0)
+    first.train(first_loader, num_epochs=2)
     first.save_state(state, epochs_done=2)
 
-    resumed = trainer_for(123)
-    resumed.train(start_epoch=resumed.load_state(state))
+    resumed, resumed_loader = setup(123)
+    resumed.train(resumed_loader, num_epochs=4, start_epoch=resumed.load_state(state))
 
     for a, b in zip(result(full), result(resumed), strict=True):
         assert np.allclose(a, b, atol=1e-6)
@@ -200,23 +237,23 @@ def test_warmup_starts_at_the_first_step():
     model = TinyModel()
     optim = Adam(get_parameters(model), lr=0.01)
     warmup = WarmupScheduler(optim, NullLRScheduler(optim), warmup_steps=4, warmup_start_lr=0.0)
-    trainer = BaseTrainer(
+    trainer = Trainer(
         model=model,
-        dataloader=Batches(),
         optim=optim,
         loss_fn=mse,
         path=AffinePath(LinearScheduler()),
         time_sampler=UniformTimeSampler(),
         lr_scheduler=warmup,
     )
+    loader = Batches()
     assert optim.lr.item() == pytest.approx(0.0)
 
     with Context(TRAINING=1):
-        trainer.epoch(0)  # 3 steps
+        trainer.epoch(loader, 0)  # 3 steps
     assert optim.lr.item() == pytest.approx(0.01 * 3 / 4)
 
     with Context(TRAINING=1):
-        trainer.epoch(1)
+        trainer.epoch(loader, 1)
     assert optim.lr.item() == pytest.approx(0.01)
 
 
@@ -254,18 +291,18 @@ class LabeledBatches:
 def test_class_conditional_epoch_trains_the_class_embedding():
     model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3)
     optim = Adam(get_parameters(model), lr=0.01)
-    trainer = BaseTrainer(
+    trainer = Trainer(
         model=model,
-        dataloader=LabeledBatches(),
         optim=optim,
         loss_fn=mse,
         path=AffinePath(LinearScheduler()),
         time_sampler=UniformTimeSampler(),
     )
+    loader = LabeledBatches()
     before = model.class_embed.weight.numpy().copy()
 
     with Context(TRAINING=1):
-        losses = [trainer.epoch(i) for i in range(3)]
+        losses = [trainer.epoch(loader, i) for i in range(3)]
 
     assert np.isfinite(losses).all()
     assert not np.allclose(before, model.class_embed.weight.numpy())
@@ -282,9 +319,6 @@ def test_guidance_mixes_conditional_and_unconditional_velocity():
 
 
 def test_guidance_short_circuits_and_updates_labels():
-    from tinyflow.solver import Heun, uniform_time_grid
-    from tinyflow.utils import preprocess_time
-
     model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3, zero_init=False)
     seen_batches = []
     orig_call = UNet.__call__
@@ -326,13 +360,6 @@ def test_guidance_short_circuits_and_updates_labels():
     np.testing.assert_allclose(out_small, expected_small.numpy(), atol=1e-5)
 
 
-def test_global_step_increments_without_lr_scheduler():
-    trainer = make_trainer()
-    with Context(TRAINING=1):
-        trainer.epoch(0)
-    assert trainer.global_step == 3
-
-
 def test_save_state_rejects_active_ema(tmp_path):
     trainer = make_trainer(ema_decay=0.9)
     with trainer.ema_weights(), pytest.raises(RuntimeError, match="EMA"):
@@ -342,7 +369,7 @@ def test_save_state_rejects_active_ema(tmp_path):
 def test_save_weights_handles_non_safetensors_suffix(tmp_path):
     trainer = make_trainer(ema_decay=0.9)
     with Context(TRAINING=1):
-        trainer.epoch(0)
+        trainer.epoch(Batches(), 0)
     out = tmp_path / "model.ckpt"
     trainer.save_weights(str(out))
     raw = tmp_path / "model_raw.ckpt"

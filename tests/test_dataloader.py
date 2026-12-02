@@ -5,7 +5,13 @@ import numpy as np
 import pytest
 from skimage.io import imsave
 
-from tinyflow.dataloader import BaseDataloader, CIFAR10Loader, FashionMNISTLoader, MNISTLoader
+from tinyflow.dataloader import (
+    BaseDataloader,
+    CIFAR10Loader,
+    FashionMNISTLoader,
+    MNISTLoader,
+    MoonsLoader,
+)
 
 
 def make_loader(n=10, batch_size=4, **kwargs):
@@ -144,3 +150,18 @@ def test_cifar10_loader(tmp_path):
     assert batch_images.dtype == np.float32
     assert np.allclose(batch_images, data[:3].reshape(3, 3, 32, 32) / 255.0)
     assert batch_labels.tolist() == [0, 1, 2]
+
+
+def test_moons_loader_generates_reproducible_float32_batches():
+    loader = MoonsLoader(n_samples=16, noise=0.05, steps_per_epoch=2)
+    assert len(loader) == 2
+
+    np.random.seed(0)
+    first = [x for x, y in loader]
+    assert len(first) == 2
+    assert first[0].shape == (16, 2) and first[0].dtype == np.float32
+
+    np.random.seed(0)
+    second = [x for x, _ in loader]
+    assert np.allclose(first[0], second[0])
+    assert np.allclose(first[1], second[1])
