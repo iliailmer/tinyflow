@@ -209,6 +209,24 @@ class TestSolve:
             atol=1e-5,
         )
 
+    def test_reuse_solver_jit_across_calls_and_shapes(self):
+        solver = Heun(rhs_fn=lambda x, t: x * t)
+        grid = uniform_time_grid(4)
+        out1 = solver.solve(T([1.0, 2.0]), grid, jit=True)
+        out2 = solver.solve(T([3.0, 4.0]), grid, jit=True)
+        # Reusing the JIT must not overwrite an earlier returned tensor
+        assert np.allclose(
+            out1.numpy(), solver.solve(T([1.0, 2.0]), grid, jit=False).numpy(), atol=1e-5
+        )
+        assert np.allclose(
+            out2.numpy(), solver.solve(T([3.0, 4.0]), grid, jit=False).numpy(), atol=1e-5
+        )
+        # A different batch shape falls back cleanly without JIT shape errors
+        out_small = solver.solve(T([5.0]), grid, jit=True)
+        assert np.allclose(
+            out_small.numpy(), solver.solve(T([5.0]), grid, jit=False).numpy(), atol=1e-5
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

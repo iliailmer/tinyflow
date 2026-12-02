@@ -32,7 +32,7 @@ from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
 from tinyflow.trainer import BaseTrainer
 
-IMAGE_SHAPES = {"mnist": (1, 28), "cifar10": (3, 32)}
+IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 KERNEL_LINE = re.compile(
     r"\*\*\*\s+\S+\s+\d+\s+(\S+).*?tm\s+([\d.]+)(us|ms|s)\s*/.*?\(\s*([\d.]+) (GFLOPS|TFLOPS)\s+([\d.]+)\|"
@@ -52,6 +52,8 @@ def make_trainer(args):
         attention_resolutions=list(m.attention_resolutions),
         time_embed_dim=m.time_embed_dim,
         dropout=m.get("dropout", 0.0),
+        num_classes=m.get("num_classes", 0),
+        adaptive_norm=m.get("adaptive_norm", False),
     )
     trainer = BaseTrainer(
         model=model,
@@ -69,7 +71,13 @@ def make_trainer(args):
 def inputs(trainer, shape):
     x = T.rand(*shape).realize()
     t = trainer.time_sampler.sample(shape[0], 1).realize()
-    return x, t, T.randn(*shape).realize()
+    x_0 = T.randn(*shape).realize()
+    y = (
+        (T.arange(shape[0], dtype="int32") % trainer.num_classes).realize()
+        if trainer.num_classes
+        else None
+    )
+    return x, t, x_0, y
 
 
 def gpu_pass(step, trainer, shape):

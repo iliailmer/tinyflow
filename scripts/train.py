@@ -239,6 +239,11 @@ def train_moons(cfg: DictConfig, model_name: str):
         mlflow.log_artifact(image_path, "generated_images")
 
 
+def _with_suffix(path: str, suffix: str) -> str:
+    stem, ext = os.path.splitext(path)
+    return f"{stem}{suffix}{ext}"
+
+
 def train_images(cfg: DictConfig, model_name: str):
     """Training loop for image datasets (MNIST, Fashion MNIST, CIFAR-10)."""
     model = create_model(cfg)
@@ -255,18 +260,23 @@ def train_images(cfg: DictConfig, model_name: str):
     trainer = create_trainer(cfg, model, time_sampler, dataloader, optim, path, lr_scheduler)
 
     checkpoint_every = cfg.training.get("checkpoint_every")
-    state_path = model_name.replace(".safetensors", "_state.safetensors")
+    state_path = _with_suffix(model_name, "_state")
     start_epoch = trainer.load_state(cfg.training.resume) if cfg.training.get("resume") else 0
 
     def save_checkpoint(epoch_idx: int):
         epoch = epoch_idx + 1
         if checkpoint_every and epoch % checkpoint_every == 0:
-            trainer.save_weights(model_name.replace(".safetensors", f"_ep{epoch:03d}.safetensors"))
+            trainer.save_weights(_with_suffix(model_name, f"_ep{epoch:03d}"))
             trainer.save_state(state_path, epoch)
 
     model = trainer.train(on_epoch_end=save_checkpoint, start_epoch=start_epoch)
     if cfg.training.get("save_model", True):
         trainer.save_weights(model_name)
+    if cfg.training.num_epochs > start_epoch and (
+        (checkpoint_every and cfg.training.num_epochs % checkpoint_every != 0)
+        or cfg.training.get("save_state", False)
+    ):
+        trainer.save_state(state_path, cfg.training.num_epochs)
 
     if cfg.training.get("log_artifacts", True):
         trainer.plot_loss(cfg.get("output_dir", "outputs"))

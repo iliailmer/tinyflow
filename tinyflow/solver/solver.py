@@ -31,6 +31,8 @@ class ODESolver(ABC):
         """
         self.rhs = rhs_fn
         self.preprocess_hook = preprocess_hook
+        self._jit_step = TinyJit(self.step)
+        self._jit_shape = None
 
     @abstractmethod
     def step(self, h, t, rhs_prev) -> T:
@@ -65,12 +67,17 @@ class ODESolver(ABC):
         ts = [float(t) for t in time_grid]
         if len(ts) < 2:
             raise ValueError("time_grid must have at least 2 points")
-        step = TinyJit(self.step) if jit else self.step
         x = x.contiguous().realize()
+        use_jit = jit and (self._jit_shape is None or x.shape == self._jit_shape)
+        if use_jit:
+            self._jit_shape = x.shape
+            step = self._jit_step
+        else:
+            step = self.step
         for i, (t0, t1) in enumerate(zip(ts[:-1], ts[1:], strict=True)):
             h = T([t1 - t0]).contiguous().realize()
             t = T([t0]).contiguous().realize()
             x = step(h, t, x).realize()
             if on_step is not None:
                 on_step(i, t1, x)
-        return x
+        return x.clone().realize() if use_jit else x
