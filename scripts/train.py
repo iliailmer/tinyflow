@@ -30,27 +30,24 @@ import os
 import hydra
 import matplotlib.pyplot as plt
 import mlflow
-import numpy as np
 from _common import (
     IMAGE_SHAPES,
     create_lr_scheduler,
     create_model,
+    create_sampler,
     create_scheduler,
-    create_solver,
     create_time_sampler,
     get_value_range,
     seed_everything,
 )
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
-from tinygrad.helpers import Context
 from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.dataloader import CIFAR10Loader, FashionMNISTLoader, MNISTLoader, MoonsLoader
 from tinyflow.losses import mse
-from tinyflow.nn import GuidedVelocity
 from tinyflow.path import AffinePath
 from tinyflow.solver import uniform_time_grid
 from tinyflow.trainer import Trainer
@@ -171,39 +168,31 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model) -> None:
     output_dir = cfg.get("output_dir", "outputs")
     time_grid = uniform_time_grid(round(1 / cfg.training.step_size))
     num_plots = cfg.training.get("num_plots", 10)
+    sampler = create_sampler(cfg, model, guidance_scale=cfg.training.get("guidance_scale", 1.0))
 
-    with Context(TRAINING=0):
-        if dataset_type == "moons":
-            n = cfg.training.get("n_samples", 100)
-            solver = create_solver(cfg, model)
-            image_path = visualize_moons(
-                T.randn(n, 2),
-                solver=solver,
-                time_grid=time_grid,
-                num_plots=num_plots,
-                save_path=os.path.join(output_dir, "moons_generation.png"),
-            )
-        else:
-            n = cfg.training.get("n_samples", 1)
-            channels, size = IMAGE_SHAPES[dataset_type]
-            rhs = model
-            if getattr(model, "num_classes", 0):
-                labels = T(np.arange(n) % model.num_classes)
-                rhs = GuidedVelocity(model, labels, cfg.training.get("guidance_scale", 1.0))
-            solver = create_solver(cfg, rhs)
-            visualize = visualize_cifar10 if dataset_type == "cifar10" else visualize_mnist
-            out_name = (
-                "cifar10_generation.png" if dataset_type == "cifar10" else "mnist_generation.png"
-            )
-            image_path = visualize(
-                T.randn(n, channels, size, size),
-                solver=solver,
-                time_grid=time_grid,
-                num_plots=num_plots,
-                save_path=os.path.join(output_dir, out_name),
-                value_range=get_value_range(cfg),
-            )
-        mlflow.log_artifact(image_path, "generated_images")
+    if dataset_type == "moons":
+        n = cfg.training.get("n_samples", 100)
+        image_path = visualize_moons(
+            T.randn(n, 2),
+            sampler=sampler,
+            time_grid=time_grid,
+            num_plots=num_plots,
+            save_path=os.path.join(output_dir, "moons_generation.png"),
+        )
+    else:
+        n = cfg.training.get("n_samples", 1)
+        channels, size = IMAGE_SHAPES[dataset_type]
+        visualize = visualize_cifar10 if dataset_type == "cifar10" else visualize_mnist
+        out_name = "cifar10_generation.png" if dataset_type == "cifar10" else "mnist_generation.png"
+        image_path = visualize(
+            T.randn(n, channels, size, size),
+            sampler=sampler,
+            time_grid=time_grid,
+            num_plots=num_plots,
+            save_path=os.path.join(output_dir, out_name),
+            value_range=get_value_range(cfg),
+        )
+    mlflow.log_artifact(image_path, "generated_images")
 
 
 def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:

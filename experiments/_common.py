@@ -5,12 +5,6 @@ import numpy as np
 from tinygrad.tensor import Tensor as T
 
 
-def schedule_grid(N: int, p: float) -> np.ndarray:
-    """Time grid t_k = 1 - (1 - k/N)^p; p=1 is uniform, p>1 clusters steps near t=1."""
-    k = np.arange(N + 1) / N
-    return 1.0 - (1.0 - k) ** p
-
-
 def normalize_for_plot(x_np: np.ndarray) -> np.ndarray:
     out = (x_np - x_np.min()) / (x_np.max() - x_np.min() + 1e-8)
     return np.clip(out, 0, 1)

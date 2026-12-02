@@ -31,17 +31,15 @@ import sys
 import hydra
 import matplotlib.pyplot as plt
 import numpy as np
-from _common import create_model, create_solver, get_value_range, seed_everything
+from _common import create_model, create_sampler, get_value_range, seed_everything
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
-from tinygrad.helpers import TRAINING
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
-from tinyflow.nn import GuidedVelocity
 from tinyflow.solver import uniform_time_grid
-from tinyflow.utils import solve_with_snapshots, to_display
+from tinyflow.utils import to_display
 
 plt.style.use("ggplot")
 
@@ -71,7 +69,16 @@ def get_dataset_config(cfg: DictConfig):
         raise ValueError(f"Unknown dataset type: {dataset_type}")
 
 
-def generate_image_grid(cfg: DictConfig, model, solver, dataset_config):
+def _image_labels(cfg: DictConfig, model, batch_size: int) -> T | None:
+    if not getattr(model, "num_classes", 0):
+        return None
+    class_label = cfg.generation.get("class_label")
+    if class_label is not None:
+        return T(np.full(batch_size, int(class_label), dtype=np.int32))
+    return None
+
+
+def generate_image_grid(cfg: DictConfig, model, sampler, dataset_config):
     """Generate a static grid of samples."""
     grid_size = cfg.generation.grid_size
     num_steps = cfg.generation.num_steps
@@ -79,11 +86,13 @@ def generate_image_grid(cfg: DictConfig, model, solver, dataset_config):
 
     print(f"Generating {grid_size}x{grid_size} grid ({grid_size * grid_size} samples)...")
 
-    # Generate samples
-    TRAINING.value = 0
     batch_size = grid_size * grid_size
     shape = (batch_size,) + dataset_config["shape"]
-    x = solver.solve(T.randn(*shape), uniform_time_grid(num_steps))
+    x = sampler.sample(
+        T.randn(*shape),
+        uniform_time_grid(num_steps),
+        labels=_image_labels(cfg, model, batch_size),
+    )
 
     x_np = to_display(x.numpy(), get_value_range(cfg))
 
@@ -124,7 +133,7 @@ def generate_image_grid(cfg: DictConfig, model, solver, dataset_config):
         plt.close()
 
 
-def generate_image_animation(cfg: DictConfig, model, solver, dataset_config):
+def generate_image_animation(cfg: DictConfig, model, sampler, dataset_config):
     """Generate an animated GIF of the generation process."""
     grid_size = cfg.generation.grid_size
     num_steps = cfg.generation.num_steps
@@ -134,17 +143,18 @@ def generate_image_animation(cfg: DictConfig, model, solver, dataset_config):
 
     print(f"Generating {grid_size}x{grid_size} animated grid with {num_frames} frames...")
 
-    # Generate samples and capture frames
-    TRAINING.value = 0
     batch_size = grid_size * grid_size
     shape = (batch_size,) + dataset_config["shape"]
-    capture_steps = set(np.linspace(1, num_steps, min(num_frames, num_steps)).round().astype(int))
+    snapshots = sampler.sample_snapshots(
+        T.randn(*shape),
+        uniform_time_grid(num_steps),
+        num_frames,
+        labels=_image_labels(cfg, model, batch_size),
+    )
     frames = []
-
-    def capture_frame(i, t, x_t):
-        if i + 1 not in capture_steps:
-            return
-        x_normalized = to_display(x_t.numpy(), get_value_range(cfg))
+    value_range = get_value_range(cfg)
+    for t, x_t in snapshots:
+        x_normalized = to_display(x_t, value_range)
 
         fig, axes = plt.subplots(grid_size, grid_size, figsize=(8, 8))
         fig.suptitle(f"t = {t:.2f}", fontsize=16, y=0.98)
@@ -172,8 +182,6 @@ def generate_image_animation(cfg: DictConfig, model, solver, dataset_config):
         frame = np.asarray(fig.canvas.buffer_rgba())[:, :, :3]
         frames.append(Image.fromarray(frame))
         plt.close(fig)
-
-    solver.solve(T.randn(*shape), uniform_time_grid(num_steps), on_step=capture_frame)
 
     # Save as GIF
     os.makedirs(cfg.generation.output_dir, exist_ok=True)
@@ -212,21 +220,12 @@ def run_image_generation(cfg: DictConfig, animated: bool):
     # Note: Scheduler/path not needed at generation time - the model has already
     # learned the velocity field during training
     dataset_config = get_dataset_config(cfg)
-    rhs = model
-    if getattr(model, "num_classes", 0):
-        batch_size = cfg.generation.grid_size * cfg.generation.grid_size
-        class_label = cfg.generation.get("class_label")
-        if class_label is not None:
-            labels = T(np.full(batch_size, int(class_label), dtype=np.int32))
-        else:
-            labels = T(np.arange(batch_size, dtype=np.int32) % model.num_classes)
-        rhs = GuidedVelocity(model, labels, cfg.generation.get("guidance_scale", 1.0))
-    solver = create_solver(cfg, rhs)
+    sampler = create_sampler(cfg, model, guidance_scale=cfg.generation.get("guidance_scale", 1.0))
 
     if animated:
-        generate_image_animation(cfg, model, solver, dataset_config)
+        generate_image_animation(cfg, model, sampler, dataset_config)
     else:
-        generate_image_grid(cfg, model, solver, dataset_config)
+        generate_image_grid(cfg, model, sampler, dataset_config)
 
 
 # --------------------------------------------------------------------------
@@ -234,7 +233,7 @@ def run_image_generation(cfg: DictConfig, animated: bool):
 # --------------------------------------------------------------------------
 
 
-def generate_moons_grid(cfg: DictConfig, solver):
+def generate_moons_grid(cfg: DictConfig, sampler):
     """Generate static visualization with multiple time snapshots."""
     n_samples = cfg.generation.n_samples
     num_steps = cfg.generation.num_steps
@@ -242,10 +241,9 @@ def generate_moons_grid(cfg: DictConfig, solver):
 
     print(f"Generating {n_samples} samples with {num_plots} snapshots...")
 
-    # Initialize samples
-    TRAINING.value = 0
-    x = T.randn(n_samples, 2)
-    snapshots = solve_with_snapshots(x, solver, uniform_time_grid(num_steps), num_plots)
+    snapshots = sampler.sample_snapshots(
+        T.randn(n_samples, 2), uniform_time_grid(num_steps), num_plots
+    )
 
     _, ax = plt.subplots(
         1, len(snapshots), figsize=(30, 4), sharex=True, sharey=True, squeeze=False
@@ -271,7 +269,7 @@ def generate_moons_grid(cfg: DictConfig, solver):
         plt.close()
 
 
-def generate_moons_animation(cfg: DictConfig, solver):
+def generate_moons_animation(cfg: DictConfig, sampler):
     """Generate an animated GIF of the generation process."""
     n_samples = cfg.generation.n_samples
     num_steps = cfg.generation.num_steps
@@ -280,10 +278,9 @@ def generate_moons_animation(cfg: DictConfig, solver):
 
     print(f"Generating {n_samples} samples with {num_plots} frames...")
 
-    # Initialize samples
-    TRAINING.value = 0
-    x = T.randn(n_samples, 2)
-    snapshots = solve_with_snapshots(x, solver, uniform_time_grid(num_steps), num_plots)
+    snapshots = sampler.sample_snapshots(
+        T.randn(n_samples, 2), uniform_time_grid(num_steps), num_plots
+    )
 
     # Create frames
     frames = []
@@ -339,12 +336,12 @@ def run_moons_generation(cfg: DictConfig, animated: bool):
 
     # Note: Scheduler/path not needed at generation time - the model has already
     # learned the velocity field during training
-    solver = create_solver(cfg, model)
+    sampler = create_sampler(cfg, model)
 
     if animated:
-        generate_moons_animation(cfg, solver)
+        generate_moons_animation(cfg, sampler)
     else:
-        generate_moons_grid(cfg, solver)
+        generate_moons_grid(cfg, sampler)
 
 
 def main_impl(cfg: DictConfig):

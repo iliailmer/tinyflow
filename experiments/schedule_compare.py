@@ -21,34 +21,21 @@ import os
 
 import matplotlib.pyplot as plt
 import mlflow
-import numpy as np
 from _common import (
     make_grid,
     normalize_for_plot,
     save_grid_figure,
-    schedule_grid,
 )
 from loguru import logger
-from tinygrad.helpers import TRAINING
+from tinygrad.helpers import Context
 from tinygrad.tensor import Tensor as T
-from tqdm import tqdm
 
 from tinyflow.nn import UNet
-from tinyflow.utils import preprocess_time
+from tinyflow.solver import Euler, power_time_grid
 
 plt.style.use("ggplot")
 
 mlflow.set_tracking_uri("sqlite:///mlflow.db")
-
-
-def euler_integrate(model, x0, ts: np.ndarray, preprocess):
-    x = x0
-    for i in tqdm(range(len(ts) - 1), desc=f"integrate N={len(ts) - 1}", leave=False):
-        t = (T.zeros(1) + float(ts[i])).contiguous()
-        h = float(ts[i + 1] - ts[i])
-        v = model(x, preprocess(t, x))
-        x = (x + h * v).realize()
-    return x
 
 
 def make_combined_figure(results, p: float, path: str):
@@ -90,14 +77,14 @@ def main():
 
     model = UNet(in_channels=1, image_size=28)
     model.load_weights(args.model_path)
-    TRAINING.value = 0
+    solver = Euler(model)
 
     mlflow.set_experiment(args.experiment)
 
     schedules = [("uniform", 1.0), ("back-loaded", args.p)]
     results = {}
 
-    with mlflow.start_run(run_name=f"compare_p{args.p}") as parent:
+    with Context(TRAINING=0), mlflow.start_run(run_name=f"compare_p{args.p}") as parent:
         mlflow.set_tags({"kind": "schedule_compare", "dataset": "mnist"})
         mlflow.log_params(
             {
@@ -114,12 +101,12 @@ def main():
                 T.manual_seed(args.seed)
                 x0 = T.randn(args.n_samples, 1, 28, 28).realize()
 
-                ts = schedule_grid(N, sched_p)
+                ts = power_time_grid(N, sched_p)
                 with mlflow.start_run(run_name=f"{label}_N{N}", nested=True) as child:
                     mlflow.set_tags({"schedule": label, "kind": "schedule_compare"})
                     mlflow.log_params({"schedule": label, "p": sched_p, "N": N, "NFE": N})
 
-                    x_final = euler_integrate(model, x0, ts, preprocess_time)
+                    x_final = solver.solve(x0, ts)
                     x_np = x_final.numpy()
                     results[(sched_p, N)] = x_np
 

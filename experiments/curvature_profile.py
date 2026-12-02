@@ -22,15 +22,14 @@ import numpy as np
 from _common import (
     normalize_per_sample,
     per_sample_norm_mean,
-    schedule_grid,
 )
 from loguru import logger
-from tinygrad.helpers import TRAINING
+from tinygrad.helpers import Context
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
 from tinyflow.nn import NeuralNetwork, UNet
-from tinyflow.utils import preprocess_time
+from tinyflow.solver import power_time_grid
 
 plt.style.use("ggplot")
 
@@ -41,7 +40,6 @@ DATASET_CONFIGS = {
     "moons": {
         "shape": (2,),
         "kind": "mlp",
-        "preprocess": preprocess_time,
         "default_path": "weights/model_moons_neural_network_ts_uniform_linear.safetensors",
         "default_batch": 256,
     },
@@ -49,7 +47,6 @@ DATASET_CONFIGS = {
         "shape": (1, 28, 28),
         "kind": "unet",
         "in_channels": 1,
-        "preprocess": preprocess_time,
         "default_path": "weights/model_mnist_unet_ts_uniform_linear.safetensors",
         "default_batch": 32,
     },
@@ -57,7 +54,6 @@ DATASET_CONFIGS = {
         "shape": (1, 28, 28),
         "kind": "unet",
         "in_channels": 1,
-        "preprocess": preprocess_time,
         "default_path": "weights/model_fashion_mnist_unet_ts_uniform_linear.safetensors",
         "default_batch": 32,
     },
@@ -65,7 +61,6 @@ DATASET_CONFIGS = {
         "shape": (3, 32, 32),
         "kind": "unet",
         "in_channels": 3,
-        "preprocess": preprocess_time,
         "default_path": "weights/model_cifar10_unet_ts_uniform_linear.safetensors",
         "default_batch": 16,
     },
@@ -83,51 +78,49 @@ def profile(
     dataset: str, model_path: str, num_steps: int, batch_size: int, eps_x: float, eps_t: float
 ):
     cfg = DATASET_CONFIGS[dataset]
-    preprocess = cfg["preprocess"]
 
     model = build_model(dataset, model_path)
     model.load_weights(model_path)
 
-    TRAINING.value = 0
     shape = tuple([batch_size] + list(cfg["shape"]))
     x = T.randn(*shape).realize()
     h = 1.0 / num_steps
 
     records = []
-    for step in tqdm(range(num_steps), desc="profiling"):
-        t_val = step * h
-        t = (T.zeros(1) + t_val).contiguous()
-        t_in = preprocess(t, x)
+    with Context(TRAINING=0):
+        for step in tqdm(range(num_steps), desc="profiling"):
+            t_val = step * h
+            t_in = T.full((batch_size, 1), t_val).contiguous()
 
-        v = model(x, t_in).realize()
-        v_norm = per_sample_norm_mean(v)
+            v = model(x, t_in).realize()
+            v_norm = per_sample_norm_mean(v)
 
-        t_plus_val = min(t_val + eps_t, 1.0)
-        t_plus = preprocess((T.zeros(1) + t_plus_val).contiguous(), x)
-        v_tplus = model(x, t_plus).realize()
-        dvdt_norm = per_sample_norm_mean((v_tplus - v) * (1.0 / max(t_plus_val - t_val, 1e-12)))
+            t_plus_val = min(t_val + eps_t, 1.0)
+            t_plus = T.full((batch_size, 1), t_plus_val).contiguous()
+            v_tplus = model(x, t_plus).realize()
+            dvdt_norm = per_sample_norm_mean((v_tplus - v) * (1.0 / max(t_plus_val - t_val, 1e-12)))
 
-        v_hat = normalize_per_sample(v)
-        v_at_xv = model(x + eps_x * v_hat, t_in).realize()
-        jvv_norm = per_sample_norm_mean((v_at_xv - v) * (1.0 / eps_x))
+            v_hat = normalize_per_sample(v)
+            v_at_xv = model(x + eps_x * v_hat, t_in).realize()
+            jvv_norm = per_sample_norm_mean((v_at_xv - v) * (1.0 / eps_x))
 
-        eta_hat = normalize_per_sample(T.randn(*shape).realize())
-        v_at_eta = model(x + eps_x * eta_hat, t_in).realize()
-        jeta_norm = per_sample_norm_mean((v_at_eta - v) * (1.0 / eps_x))
+            eta_hat = normalize_per_sample(T.randn(*shape).realize())
+            v_at_eta = model(x + eps_x * eta_hat, t_in).realize()
+            jeta_norm = per_sample_norm_mean((v_at_eta - v) * (1.0 / eps_x))
 
-        lte_proxy = dvdt_norm + jvv_norm * v_norm
-        record = {
-            "t": t_val,
-            "v": v_norm,
-            "dvdt": dvdt_norm,
-            "Jvv": jvv_norm,
-            "Jeta": jeta_norm,
-            "lte_proxy": lte_proxy,
-        }
-        mlflow.log_metrics(record, step=step)
-        records.append(record)
+            lte_proxy = dvdt_norm + jvv_norm * v_norm
+            record = {
+                "t": t_val,
+                "v": v_norm,
+                "dvdt": dvdt_norm,
+                "Jvv": jvv_norm,
+                "Jeta": jeta_norm,
+                "lte_proxy": lte_proxy,
+            }
+            mlflow.log_metrics(record, step=step)
+            records.append(record)
 
-        x = (x + h * v).realize()
+            x = (x + h * v).realize()
 
     return records
 
@@ -193,8 +186,8 @@ def make_story_plot(records, dataset: str, N: int, p: float):
         )
 
     ax = axes[1]
-    uniform = schedule_grid(N, 1.0)
-    backloaded = schedule_grid(N, p)
+    uniform = power_time_grid(N, 1.0)
+    backloaded = power_time_grid(N, p)
     ax.scatter(uniform, np.full_like(uniform, 1.0), marker="|", s=400, color="C0")
     ax.scatter(backloaded, np.full_like(backloaded, 0.0), marker="|", s=400, color="C2")
     ax.text(-0.04, 1.0, "uniform", ha="right", va="center", fontsize=10)

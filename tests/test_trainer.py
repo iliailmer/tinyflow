@@ -8,14 +8,12 @@ from tinygrad.tensor import Tensor as T
 
 from tinyflow.dataloader import BaseDataloader
 from tinyflow.losses import mse
-from tinyflow.nn import BaseNeuralNetwork, GuidedVelocity, UNet
+from tinyflow.nn import BaseNeuralNetwork, UNet
 from tinyflow.nn_utils.lr_scheduler import NullLRScheduler, StepLRScheduler, WarmupScheduler
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
-from tinyflow.solver import Heun, uniform_time_grid
 from tinyflow.time_sampler import UniformTimeSampler
 from tinyflow.trainer import Trainer, clip_grad_norm, ot_pair
-from tinyflow.utils import preprocess_time
 
 
 class TinyModel(BaseNeuralNetwork):
@@ -306,58 +304,6 @@ def test_class_conditional_epoch_trains_the_class_embedding():
 
     assert np.isfinite(losses).all()
     assert not np.allclose(before, model.class_embed.weight.numpy())
-
-
-def test_guidance_mixes_conditional_and_unconditional_velocity():
-    model = UNet(in_channels=1, image_size=8, channels=(4, 8), num_classes=3, zero_init=False)
-    x, t, y = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 2])
-    v_y, v_none = model(x, t, y).numpy(), model(x, t).numpy()
-
-    for scale in [0.0, 1.0, 2.5]:
-        guided = GuidedVelocity(model, y, scale)(x, t).numpy()
-        np.testing.assert_allclose(guided, v_none + scale * (v_y - v_none), atol=1e-5)
-
-
-def test_guidance_short_circuits_and_updates_labels():
-    model = UNet(in_channels=1, image_size=8, channels=(8, 16), num_classes=3, zero_init=False)
-    seen_batches = []
-    orig_call = UNet.__call__
-
-    def spy_call(self, x, t, y=None):
-        seen_batches.append(x.shape[0])
-        return orig_call(self, x, t, y)
-
-    UNet.__call__ = spy_call  # pyright: ignore
-    try:
-        x, t, y1, y2 = T.randn(2, 1, 8, 8), T([[0.3], [0.7]]), T([0, 1]), T([2, 0])
-        GuidedVelocity(model, y1, 0.0)(x, t).realize()
-        GuidedVelocity(model, y1, 1.0)(x, t).realize()
-        GuidedVelocity(model, y1, 2.0)(x, t).realize()
-        assert seen_batches == [2, 2, 4]
-    finally:
-        UNet.__call__ = orig_call  # pyright: ignore
-
-    guided = GuidedVelocity(model, y1, 2.0)
-    solver = Heun(guided, preprocess_hook=preprocess_time)
-    grid = uniform_time_grid(3)
-    out1 = solver.solve(x, grid, jit=True).numpy()
-    guided.set_labels(y2)
-    # set_labels must not mutate the caller's original label tensor
-    assert y1.numpy().tolist() == [0, 1]
-    out2 = solver.solve(x, grid, jit=True).numpy()
-    expected2 = Heun(GuidedVelocity(model, y2, 2.0), preprocess_hook=preprocess_time).solve(
-        x, grid, jit=False
-    )
-    assert not np.allclose(out1, out2)
-    np.testing.assert_allclose(out2, expected2.numpy(), atol=1e-5)
-
-    # Trailing smaller batch
-    guided.set_labels(T([1]))
-    out_small = solver.solve(x[:1], grid, jit=True).numpy()
-    expected_small = Heun(
-        GuidedVelocity(model, T([1]), 2.0), preprocess_hook=preprocess_time
-    ).solve(x[:1], grid, jit=False)
-    np.testing.assert_allclose(out_small, expected_small.numpy(), atol=1e-5)
 
 
 def test_save_state_rejects_active_ema(tmp_path):
