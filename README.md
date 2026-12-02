@@ -15,13 +15,13 @@ Flow matching is an approach to generative modeling that learns to transform a n
 
 - **Paths:** `AffinePath`, `OptimalTransportPath`
 - **Schedulers:** Linear, Cosine, Polynomial, Linear Variance Preserving (LVP)
-- **ODE solvers:** Euler, Heun, Midpoint, RK4, DDIM (deterministic, same result as Euler)
-- **Time samplers for training:** uniform, logit-normal, mode/heavy-tail, cos
-- **Models:** `MLPNetwork`, and one configurable `UNet` (`model=unet`, or `model=unet_large` with self-attention)
+- **ODE solvers:** Euler, Heun, Midpoint, RK4, DDIM (deterministic, same result as Euler) with cached `TinyJit` stepping
+- **Time samplers for training:** uniform, logit-normal (CIFAR-10 default), mode/heavy-tail, cos
+- **Models:** `MLPNetwork`, and an ADM/DDPM-style `UNet` (pre-activation 2-conv ResBlocks with AdaGN, zero-initialized residual/output convs, encoder/bottleneck/decoder self-attention, optional class conditioning + classifier-free guidance via `GuidedVelocity`)
+- **Training recipe:** EMA weights, gradient clipping, warmup + cosine/step LR schedules, horizontal flips, minibatch optimal-transport pairing (`training.ot_pairing`), periodic checkpoints, and bit-exact resumable training state (`training.resume`)
 - **Datasets:** MNIST, Fashion MNIST, CIFAR-10, 2D moons
-- **LR schedulers:** step, cosine, warmup
-- **Experiment tracking:** Hydra configuration and MLflow logging
-- **Generation tools:** static sample grids and animated GIFs
+- **Evaluation & tracking:** Inception-v3 FID/KID (`scripts/fid.py`), Hydra configuration, and MLflow logging (local SQLite or remote server via `MLFLOW_TRACKING_URI`)
+- **Generation tools:** static sample grids (including class-conditional / CFG) and animated GIFs
 
 ## Quick Start
 
@@ -105,7 +105,9 @@ uv run --group eval scripts/fid.py score outputs/fid/<name>.npz
 uv run --group eval scripts/fid.py score --real-test
 ```
 
-`sample` takes the value range from `configs/dataset/<dataset>.yaml` (CIFAR-10: [-1, 1]); pass `--value-range 0 1` for checkpoints trained with another range. Compare runs at the same number of samples: FID with 10k samples is higher than with the 50k used in papers. KID is unbiased at small sample sizes.
+`sample` takes the value range from `configs/dataset/<dataset>.yaml` (CIFAR-10: [-1, 1]); pass `--value-range 0 1` for checkpoints trained with another range. Run sampling with `BEAM=0` for reliable outputs. Compare runs at the same number of samples: FID with 10k samples is higher than with the 50k used in papers. KID is unbiased at small sample sizes.
+
+**Current CIFAR-10 benchmark (Apple Silicon, single laptop):** 25.8M class-conditional `UNet` (`model=unet_large_cond`, `logit_normal`, `hflip`, `ema_decay=0.9995`, `lr=5e-4`, `warmup_cosine`, 150 epochs, ~10 h) reaches **FID 9.06 / KID×1000 2.03** on 10k samples (Heun 50 steps, `guidance=2.0`).
 
 ## Configuration with Hydra
 
@@ -123,11 +125,11 @@ uv run scripts/train.py +experiment=quick_test
 | Group | Options | Default |
 |---|---|---|
 | `dataset` | `mnist`, `fashion_mnist`, `cifar10`, `moons` | `mnist` |
-| `model` | `unet`, `unet_large`, `neural_network` | `unet` |
+| `model` | `unet`, `unet_large`, `unet_large_cond`, `neural_network` | `unet` |
 | `scheduler` | `linear`, `cosine`, `polynomial`, `lvp` | `linear` |
 | `solver` | `euler`, `heun`, `midpoint`, `rk4`, `ddim` | `heun` |
-| `time_sampler` | `uniform`, `logit_normal`, `mode_heavy_tail`, `cos` | `uniform` |
-| `lr_scheduler` | `none`, `step`, `cosine`, `cosine_warm_restarts`, `cosine_warmup`, `cosine_warmup_long`, `step_warmup` | `none` |
+| `time_sampler` | `uniform`, `logit_normal`, `mode_heavy_tail`, `cos` | `uniform` (`logit_normal` for `cifar10_default`) |
+| `lr_scheduler` | `none`, `step`, `cosine`, `cosine_warm_restarts`, `cosine_warmup`, `cosine_warmup_long`, `step_warmup`, `warmup_constant`, `warmup_cosine` | `none` |
 | `training` | `mnist_default`, `cifar10_default`, `cifar10_improved`, `moons_default` | `mnist_default` |
 | `experiment` | `quick_test`, `moons_comparison`, `mnist_cosine`, `mnist_polynomial` | none |
 
@@ -199,10 +201,13 @@ configs/                       # Hydra configuration files
 scripts/
 ├── _common.py                 # Shared Hydra config helpers
 ├── train.py                   # Training entry point (moons and image datasets)
-├── generate.py                # Generation entry point (static grid / animation)
+├── generate.py                # Generation entry point (static grid / animation, CFG)
+├── fid.py                     # Sample generation and Inception-v3 FID / KID scoring
 └── download_datasets.py       # Dataset download helper
 
-experiments/                   # ODE-solver and time-schedule research scripts
+experiments/                   # Profiling, HPO, and ODE-solver research scripts
+├── profile_step.py            # Per-step and --layers GPU profiling
+├── optuna_search.py           # Optuna hyperparameter search
 ├── solver_compare.py          # Compare solvers (Euler/Heun/RK4) at fixed NFE
 ├── schedule_compare.py        # Compare uniform vs back-loaded time schedules
 ├── curvature_profile.py       # Velocity-field curvature / LTE-proxy profiling
@@ -229,12 +234,12 @@ uv run pre-commit install
 
 ## Planned Work
 
-The goal is good image quality with few resources: UNets of at most 35M parameters on MNIST and CIFAR-10, trained on one laptop.
+The CIFAR-10 milestone (FID < 10 with a ≤35M UNet on one laptop) is now achieved (**FID 9.06**, 25.8M params). Next directions:
 
-- Faster training steps (kernel search, half precision, custom kernels)
-- Training recipe for long runs, and resume from a checkpoint
-- Minibatch optimal-transport pairing
-- Few-step sampling
+- Few-step sampling (MeanFlow, shortcut models, consistency flow matching, reflow)
+- Language flow matching (small 10–30M Transformer in tinygrad, discrete / flow-map LMs)
+- Flow-matching error analysis & stochastic / predictor-corrector samplers
+- Flow matching posterior estimation (FMPE) for ODE inverse problems
 
 ## Contributing
 
