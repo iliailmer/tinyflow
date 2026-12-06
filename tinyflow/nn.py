@@ -14,6 +14,7 @@ from tinyflow.nn_utils.conv import (
     zero_init_conv,
 )
 from tinyflow.nn_utils.time_embedding import SinusoidalTimeEmbedding, TimeEmbedding
+from tinyflow.nn_utils.transformer import AdaLNFinalLayer, DiTBlock, rope_freqs_2d
 
 
 class BaseNeuralNetwork:
@@ -246,6 +247,148 @@ class UNet(BaseNeuralNetwork):
                 h = self.upsamples[level](h, target_size)
 
         return self.out_conv(self.out_norm(h).swish())
+
+
+class DiT(BaseNeuralNetwork):
+    """
+    Diffusion / Flow Transformer velocity model for square images (Peebles & Xie, 2023)
+    with 2D RoPE, QK-Norm, SwiGLU, AdaLN-Zero, and optional U-ViT long skip connections.
+
+    Args:
+        in_channels: Number of image channels
+        out_channels: Number of output channels, in_channels if None
+        image_size: Height and width of the input images (must be divisible by patch_size)
+        patch_size: Spatial patch size (2 gives 16x16 = 256 tokens on 32x32 CIFAR-10)
+        hidden_dim: Transformer token embedding dimension
+        depth: Number of DiTBlocks
+        num_heads: Attention heads per block
+        mlp_dim: SwiGLU hidden width (defaults to ~8/3 * hidden_dim rounded to 64)
+        time_embed_dim: Dimension of the sinusoidal time embedding
+        dropout: Dropout probability in attention and MLP, in training only
+        num_classes: With num_classes > 0 the model takes a class label y; label num_classes
+            means "no class" (unconditional velocity for CFG).
+        long_skip: Add symmetric U-ViT long skip connections between early and late blocks
+        qk_norm: Apply RMSNorm to Q and K before RoPE
+        zero_init: Zero-initialize AdaLN modulations and final linear unpatchify head
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        out_channels: int | None = None,
+        image_size: int = 32,
+        patch_size: int = 2,
+        hidden_dim: int = 384,
+        depth: int = 12,
+        num_heads: int = 6,
+        mlp_dim: int | None = None,
+        time_embed_dim: int = 256,
+        dropout: float = 0.0,
+        num_classes: int = 0,
+        long_skip: bool = True,
+        qk_norm: bool = True,
+        zero_init: bool = True,
+    ):
+        super().__init__()
+        if image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})"
+            )
+        if hidden_dim % num_heads != 0:
+            raise ValueError(
+                f"hidden_dim ({hidden_dim}) must be divisible by num_heads ({num_heads})"
+            )
+        head_dim = hidden_dim // num_heads
+        if head_dim % 4 != 0:
+            raise ValueError(f"2D RoPE requires head_dim divisible by 4, got {head_dim}")
+
+        self.in_channels = in_channels
+        self.out_channels = out_channels or in_channels
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.grid_size = image_size // patch_size
+        self.hidden_dim = hidden_dim
+        self.depth = depth
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.num_classes = num_classes
+        self.long_skip = long_skip
+
+        self.patch_embed = nn.Conv2d(
+            in_channels, hidden_dim, kernel_size=patch_size, stride=patch_size
+        )
+        self.time_embed = SinusoidalTimeEmbedding(time_embed_dim)
+        self.time_mlp = [
+            nn.Linear(time_embed_dim, hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+        ]
+        if num_classes:
+            self.class_embed = nn.Embedding(num_classes + 1, hidden_dim)
+            self.class_embed.weight = Tensor.randn(num_classes + 1, hidden_dim) * 0.02
+
+        self.blocks = [
+            DiTBlock(
+                dim=hidden_dim,
+                num_heads=num_heads,
+                mlp_dim=mlp_dim,
+                dropout=dropout,
+                qk_norm=qk_norm,
+                zero_init=zero_init,
+            )
+            for _ in range(depth)
+        ]
+        self.skip_projs = (
+            [nn.Linear(2 * hidden_dim, hidden_dim) for _ in range(depth // 2)] if long_skip else []
+        )
+        self.final_layer = AdaLNFinalLayer(
+            hidden_dim, patch_size * patch_size * self.out_channels, zero_init=zero_init
+        )
+
+    def __call__(self, x: Tensor, t: Tensor, y: Tensor | None = None) -> Tensor:
+        """
+        Args:
+            x: Images, shape (batch_size, in_channels, image_size, image_size)
+            t: Time, shape (batch_size, 1)
+            y: Class labels, shape (batch_size,); None means "no class"
+
+        Returns:
+            Predicted velocity, shape (batch_size, out_channels, image_size, image_size)
+        """
+        B = int(x.shape[0])
+        g, p = self.grid_size, self.patch_size
+
+        c = self.time_mlp[1](self.time_mlp[0](self.time_embed(t)).swish())
+        if self.num_classes:
+            if y is None:
+                y = Tensor.full((B,), self.num_classes, dtype="int32")
+            c = c + self.class_embed(y)
+
+        h = self.patch_embed(x).reshape(B, self.hidden_dim, g * g).transpose(1, 2)
+        rope = rope_freqs_2d(g, g, self.head_dim)
+
+        if self.long_skip:
+            half = self.depth // 2
+            mid_end = self.depth - half
+            skips: list[Tensor] = []
+            for i, block in enumerate(self.blocks):
+                if i >= mid_end:
+                    cat = h.cat(skips.pop(), dim=-1).contiguous().contiguous_backward()
+                    h = self.skip_projs[i - mid_end](cat.reshape(-1, 2 * self.hidden_dim)).reshape(
+                        B, g * g, self.hidden_dim
+                    )
+                h = block(h, c, rope)
+                if i < half:
+                    skips.append(h)
+        else:
+            for block in self.blocks:
+                h = block(h, c, rope)
+
+        h = self.final_layer(h, c)
+        return (
+            h.reshape(B, g, g, p, p, self.out_channels)
+            .permute(0, 5, 1, 3, 2, 4)
+            .reshape(B, self.out_channels, g * p, g * p)
+        )
 
 
 MLP = MLPNetwork

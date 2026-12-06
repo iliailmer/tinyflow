@@ -39,6 +39,8 @@ def sample(args):
     from tinyflow.utils import to_display
 
     model_cfg = OmegaConf.load(f"configs/model/{args.model_config}.yaml").model
+    if args.set:
+        model_cfg = OmegaConf.merge(model_cfg, OmegaConf.from_dotlist(args.set))
     cfg = OmegaConf.create(
         {"model": model_cfg, "dataset": {"name": args.dataset}, "solver": {"type": args.solver}}
     )
@@ -157,6 +159,12 @@ def main():
     s.add_argument("--dataset", default="cifar10", choices=["cifar10", "mnist", "fashion_mnist"])
     s.add_argument(
         "--model-config", default="unet", help="model config name, as in configs/model/<name>.yaml"
+    )
+    s.add_argument(
+        "--set",
+        nargs="*",
+        default=[],
+        help="model config overrides, e.g. --set num_classes=10 long_skip=false",
     )
     s.add_argument(
         "--value-range",

@@ -4,7 +4,7 @@ import numpy as np
 from omegaconf import DictConfig
 from tinygrad.tensor import Tensor as T
 
-from tinyflow.nn import NeuralNetwork, UNet
+from tinyflow.nn import DiT, NeuralNetwork, UNet
 from tinyflow.nn_utils.lr_scheduler import (
     CosineAnnealingLR,
     NullLRScheduler,
@@ -54,6 +54,23 @@ def create_model(cfg: DictConfig):
             dropout=cfg.model.get("dropout", 0.0),
             num_classes=cfg.model.get("num_classes", 0),
             adaptive_norm=cfg.model.get("adaptive_norm", True),
+            zero_init=cfg.model.get("zero_init", True),
+        )
+    if model_type == "dit" and dataset_type in IMAGE_SHAPES:
+        in_channels, image_size = IMAGE_SHAPES[dataset_type]
+        return DiT(
+            in_channels=in_channels,
+            image_size=image_size,
+            patch_size=cfg.model.get("patch_size", 2),
+            hidden_dim=cfg.model.hidden_dim,
+            depth=cfg.model.depth,
+            num_heads=cfg.model.num_heads,
+            mlp_dim=cfg.model.get("mlp_dim", None),
+            time_embed_dim=cfg.model.get("time_embed_dim", 256),
+            dropout=cfg.model.get("dropout", 0.0),
+            num_classes=cfg.model.get("num_classes", 0),
+            long_skip=cfg.model.get("long_skip", True),
+            qk_norm=cfg.model.get("qk_norm", True),
             zero_init=cfg.model.get("zero_init", True),
         )
 
