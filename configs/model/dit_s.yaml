@@ -1,0 +1,16 @@
+# @package _global_
+
+model:
+  name: "dit_s"
+  type: "dit"
+  patch_size: 2  # 16x16 = 256 tokens on 32x32 CIFAR-10, 14x14 = 196 tokens on 28x28 MNIST
+  hidden_dim: 384  # ~34.3M params with depth=12 and long_skip=true (~32.5M without)
+  depth: 12
+  num_heads: 6
+  mlp_dim: null  # defaults to 1024 (8/3 * hidden_dim rounded to 64)
+  time_embed_dim: 256
+  dropout: 0.0  # in attention and MLP, training only
+  num_classes: 0  # 10 for class-conditional generation (CIFAR-10, MNIST)
+  long_skip: true  # symmetric U-ViT long skip connections for pixel-space convergence
+  qk_norm: true  # RMSNorm on Q and K before 2D RoPE
+  zero_init: true  # AdaLN-Zero and zero-init final unpatchify head
