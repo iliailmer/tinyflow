@@ -12,9 +12,9 @@ _ROPE_CACHE: dict[tuple, tuple[Tensor, Tensor]] = {}
 
 def zero_init_linear(linear: nn.Linear) -> nn.Linear:
     """Zero-initialize a Linear layer's weight and bias in place."""
-    linear.weight = Tensor.zeros(*linear.weight.shape)
+    linear.weight = Tensor.zeros(*linear.weight.shape).contiguous()
     if linear.bias is not None:
-        linear.bias = Tensor.zeros(*linear.bias.shape)
+        linear.bias = Tensor.zeros(*linear.bias.shape).contiguous()
     return linear
 
 

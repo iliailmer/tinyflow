@@ -13,18 +13,20 @@ from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load, safe_s
 from tinygrad.tensor import Tensor as T
 from tqdm.auto import tqdm
 
+from tinyflow.flow_map import FlowMapObjective
 from tinyflow.losses import mse
 from tinyflow.nn import BaseNeuralNetwork
 from tinyflow.path import Path
 from tinyflow.time_sampler import BaseTimeSampler
 
 
-def clip_grad_norm(params: list[T], max_norm: float) -> T:
+def clip_grad_norm(params: list[T], max_norm: float, *extra: T) -> T:
     """Scale the gradients so that their global L2 norm is at most max_norm. Returns the norm."""
     grads = [p.grad for p in params if p.grad is not None]
-    # Realize the gradients, then the scale. Without the first, the norm kernel recomputes the
-    # backward pass; without the second, every parameter update recomputes the norm.
-    T.realize(*grads)
+    # Realize the gradients (and any attached scalar loss), then the scale. Without the first,
+    # the norm kernel recomputes the backward pass (or hits assign-graph cycles if loss is
+    # realized later with optim.schedule_step()); without the second, every update recomputes norm.
+    T.realize(*grads, *extra)
     norm = T.stack(*[g.square().sum() for g in grads]).sum().sqrt()
     scale = (max_norm / (norm + 1e-6)).minimum(1.0).realize()
     for p in params:
@@ -64,6 +66,7 @@ class Trainer:
         ot_pairing: bool = False,
         label_dropout: float = 0.1,
         sample_prior: Callable[[tuple[int, ...]], T] | None = None,
+        objective: FlowMapObjective | None = None,
     ):
         if time_sampler is None:
             raise ValueError("Time sampler cannot be None")
@@ -79,6 +82,7 @@ class Trainer:
         self.num_classes = getattr(model, "num_classes", 0)
         self.label_dropout = label_dropout
         self.sample_prior = sample_prior or (lambda shape: T.randn(*shape))
+        self.objective = objective
         self.losses: list[float] = []
         self.global_step = 0
         self.accumulation_step = 0
@@ -172,24 +176,33 @@ class Trainer:
     def _velocity(self, x_t: T, t: T, cond: T | None) -> T:
         return self.model(x_t, t) if cond is None else self.model(x_t, t, cond)  # pyright: ignore
 
-    def _train_step(self, x: T, t: T, x_0: T, cond: T | None = None) -> T:
+    def _compute_loss(self, x: T, t: T, x_0: T, cond: T | None, d: T | None) -> T:
+        if self.objective is not None:
+            assert d is not None, "flow map objective requires step-size tensor d"
+            return self.objective.loss(self.model, self.path, x, t, d, x_0, cond, self.loss_fn)
         x_t, dx_t = self.path.sample(x_1=x, t=t, x_0=x_0)
+        return self.loss_fn(self._velocity(x_t, t, cond), dx_t)
+
+    def _train_step(self, x: T, t: T, x_0: T, cond: T | None = None, d: T | None = None) -> T:
         self.optim.zero_grad()
-        loss = self.loss_fn(self._velocity(x_t, t, cond), dx_t).backward()
+        loss = self._compute_loss(x, t, x_0, cond, d).backward()
         if self.grad_clip:
-            clip_grad_norm(self.optim.params, self.grad_clip)
+            clip_grad_norm(self.optim.params, self.grad_clip, loss)
+            T.realize(*self.optim.schedule_step())
+            return loss
         # Realize the loss with the update. A loss.item() before optim.step() runs the
         # forward pass twice, and a loss.item() after it hangs the Metal GPU.
         return loss.realize(*self.optim.schedule_step())
 
-    def _accumulation_step(self, x: T, t: T, x_0: T, cond: T | None = None) -> T:
-        x_t, dx_t = self.path.sample(x_1=x, t=t, x_0=x_0)
+    def _accumulation_step(
+        self, x: T, t: T, x_0: T, cond: T | None = None, d: T | None = None
+    ) -> T:
         if self.accumulation_step == 0:
             self.optim.zero_grad()
 
         # Scale the loss so that accumulated gradients average over the steps
         loss = (
-            self.loss_fn(self._velocity(x_t, t, cond), dx_t) / self.gradient_accumulation_steps
+            self._compute_loss(x, t, x_0, cond, d) / self.gradient_accumulation_steps
         ).backward()
         self.accumulation_step += 1
         if self.accumulation_step >= self.gradient_accumulation_steps:
@@ -201,16 +214,18 @@ class Trainer:
             loss.realize(*[p.grad for p in self.optim.params if p.grad is not None])
         return loss * self.gradient_accumulation_steps
 
-    def step(self, x: T, t: T, x_0: T, cond: T | None = None, *, jit: bool = True) -> T:
+    def step(
+        self, x: T, t: T, x_0: T, cond: T | None = None, d: T | None = None, *, jit: bool = True
+    ) -> T:
         """Run one forward + backward + optimizer (or accumulation) step and return the loss."""
         if self._jit_shape is None:
             self._jit_shape = x.shape
         if self.gradient_accumulation_steps > 1:
-            return self._accumulation_step(x, t, x_0, cond)
+            return self._accumulation_step(x, t, x_0, cond, d)
         if jit and x.shape == self._jit_shape:
-            return self._jit_train_step(x, t, x_0, cond)
+            return self._jit_train_step(x, t, x_0, cond, d)
         # The compiled step accepts one batch shape; other shapes or jit=False run directly
-        return self._train_step(x, t, x_0, cond)
+        return self._train_step(x, t, x_0, cond, d)
 
     def _ema_step(self, decay: T) -> T:
         updates = [
@@ -260,8 +275,12 @@ class Trainer:
 
         for x_batch, cond_batch in batches:
             x = T(x_batch).realize()
-            t = self.time_sampler.sample(x.shape[0], 1).realize()
-            x_0 = self.sample_prior(tuple(int(d) for d in x.shape)).realize()
+            if self.objective is not None:
+                t, d = self.objective.sample_times(self.time_sampler, int(x.shape[0]))
+            else:
+                t = self.time_sampler.sample(int(x.shape[0]), 1).realize()
+                d = None
+            x_0 = self.sample_prior(tuple(int(dim) for dim in x.shape)).realize()
             if self.ot_pairing:
                 x_0 = ot_pair(x_0, x)
             cond = (
@@ -270,7 +289,7 @@ class Trainer:
                 else None
             )
 
-            loss_value = self.step(x, t, x_0, cond).item()
+            loss_value = self.step(x, t, x_0, cond, d).item()
             mean_loss += loss_value
             self.losses.append(loss_value)
 

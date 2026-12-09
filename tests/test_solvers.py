@@ -37,7 +37,7 @@ def test_step_accuracy_convergence_and_nfe():
         2,
         4,
     )
-    assert set(SOLVERS) == {"euler", "midpoint", "heun", "rk4"}
+    assert set(SOLVERS) == {"euler", "midpoint", "heun", "rk4", "flow_map"}
 
 
 def test_time_grids_and_validation():
