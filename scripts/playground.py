@@ -35,10 +35,10 @@ from pydantic import BaseModel, Field
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.language import (
-    CharTokenizer,
     SimplexVelocity,
     TextDiT,
     der_time_grid,
+    load_tokenizer,
     token_entropy,
 )
 from tinyflow.nn import DiT, NeuralNetwork, UNet
@@ -112,17 +112,32 @@ def _preset_registry() -> dict[str, dict[str, Any]]:
             "solvers": ["flow_map", "euler", "heun"],
             "classes": CIFAR10_CLASSES,
         },
+        "flm_tinystories_bpe": {
+            "id": "flm_tinystories_bpe",
+            "modality": "text",
+            "name": "TextDiT-S FLM (TinyStories BPE-1024)",
+            "description": "22.6M-param BPE simplex Flow Language Model (25 ep, L=64, V=1024, DER schedule)",
+            "checkpoint": str(
+                ROOT_DIR / "weights/flm25_tinystories_bpe1024_text_dit_s.safetensors"
+            ),
+            "vocab_path": str(ROOT_DIR / "weights/flm25_tinystories_bpe1024_text_dit_s_vocab.json"),
+            "seq_len": 64,
+            "default_solver": "heun",
+            "default_steps": 50,
+            "default_temperature": 0.55,
+            "solvers": ["euler", "heun", "midpoint"],
+        },
         "flm_shakespeare": {
             "id": "flm_shakespeare",
             "modality": "text",
-            "name": "TextDiT-S FLM (Tiny Shakespeare)",
-            "description": "21.9M-param continuous simplex Flow Language Model (seq_len=128, V=65, DER schedule)",
-            "checkpoint": str(ROOT_DIR / "weights/flm60_shakespeare_text_dit_s.safetensors"),
-            "vocab_path": str(ROOT_DIR / "weights/flm60_shakespeare_text_dit_s_vocab.json"),
+            "name": "TextDiT-S FLM (Tiny Shakespeare Char, 300 ep)",
+            "description": "21.9M-param char-level simplex Flow Language Model (seq_len=128, V=65, DER schedule)",
+            "checkpoint": str(ROOT_DIR / "weights/flm300_shakespeare_text_dit_s.safetensors"),
+            "vocab_path": str(ROOT_DIR / "weights/flm300_shakespeare_text_dit_s_vocab.json"),
             "seq_len": 128,
             "default_solver": "euler",
             "default_steps": 50,
-            "default_temperature": 0.85,
+            "default_temperature": 0.65,
             "solvers": ["euler", "heun", "midpoint"],
         },
         "moons_mlp": {
@@ -201,11 +216,11 @@ def _load_preset(model_id: str) -> tuple[dict[str, Any], Any]:
         )
         model.load_weights(ckpt)
         bundle = model
-    elif model_id == "flm_shakespeare":
+    elif meta["modality"] == "text":
         vocab_path = meta["vocab_path"]
         if not os.path.exists(vocab_path):
             raise HTTPException(status_code=404, detail=f"Vocab file not found: {vocab_path}")
-        tokenizer = CharTokenizer.load(vocab_path)
+        tokenizer = load_tokenizer(vocab_path)
         model = TextDiT(
             vocab_size=tokenizer.vocab_size,
             seq_len=meta["seq_len"],
@@ -310,7 +325,7 @@ class ImageGenerateRequest(BaseModel):
 
 
 class TextGenerateRequest(BaseModel):
-    model_id: str = "flm_shakespeare"
+    model_id: str = "flm_tinystories_bpe"
     seed: int = 42
     noise_scale: float = Field(1.0, ge=0.2, le=2.0)
     solver: str = "euler"
@@ -520,6 +535,7 @@ def generate_text(req: TextGenerateRequest) -> dict[str, Any]:
                 {
                     "t": round(float(t_val), 4),
                     "text": tokenizer.decode(ids),
+                    "tokens": [tokenizer.decode([int(tok_id)]) for tok_id in ids],
                     "confidences": [round(float(c), 3) for c in conf],
                 }
             )

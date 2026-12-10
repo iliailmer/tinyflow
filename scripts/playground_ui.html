@@ -492,9 +492,9 @@
         <textarea id="txt-suffix" placeholder="e.g. &#10;JULIET:"></textarea>
         <div class="chip-row">
           <span class="chip" data-prefix="" data-suffix="">Unconditional</span>
-          <span class="chip" data-prefix="ROMEO:\n" data-suffix="">Prefix: ROMEO</span>
+          <span class="chip" data-prefix="Once upon a time, a little dog named Max " data-suffix="">Story prefix</span>
+          <span class="chip" data-prefix="Once upon a time, a little dog named Max " data-suffix=" and they lived happily ever after.">Infill: Story</span>
           <span class="chip" data-prefix="ROMEO:\n" data-suffix="\n\nJULIET:\n">Infill: ROMEO→JULIET</span>
-          <span class="chip" data-prefix="KING RICHARD II:\n" data-suffix="\nExit.">Infill: King Speech</span>
         </div>
       </div>
 
@@ -730,6 +730,11 @@ function syncTxtModelDefaults() {
   const m = MODELS.find(x => x.id === $('txt-model').value);
   if (!m) return;
   $('txt-model-desc').textContent = m.description + (m.available ? '' : ' — reload once training completes.');
+  if (m.default_solver) $('txt-solver').value = m.default_solver;
+  if (m.default_temperature) {
+    $('txt-temp').value = m.default_temperature;
+    $('txt-temp-v').textContent = Number(m.default_temperature).toFixed(2);
+  }
 }
 
 // ---------------- Image Generation ----------------
@@ -853,8 +858,8 @@ function renderTxtFrame(idx) {
   const stage = $('txt-stage');
   stage.innerHTML = '';
   const frag = document.createDocumentFragment();
-  const chars = Array.from(snap.text);
-  chars.forEach((ch, i) => {
+  const toks = snap.tokens || Array.from(snap.text);
+  toks.forEach((tokStr, i) => {
     const span = document.createElement('span');
     span.className = 'tok' + (clamped.has(i) ? ' clamped' : '');
     const c = snap.confidences[i] ?? 0;
@@ -866,8 +871,8 @@ function renderTxtFrame(idx) {
     span.style.backgroundColor = clamped.has(i)
       ? 'rgba(245, 185, 66, 0.22)'
       : `rgba(${r}, ${g}, ${b}, ${alpha})`;
-    span.title = `pos ${i} | conf=${(c * 100).toFixed(0)}%` + (clamped.has(i) ? ' (clamped)' : '');
-    span.textContent = ch;
+    span.title = `tok ${i}: ${JSON.stringify(tokStr)} | conf=${(c * 100).toFixed(0)}%` + (clamped.has(i) ? ' (clamped)' : '');
+    span.textContent = tokStr;
     frag.appendChild(span);
   });
   stage.appendChild(frag);
