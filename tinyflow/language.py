@@ -3,6 +3,8 @@
 import json
 import math
 import os
+import re
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from functools import lru_cache
 
@@ -90,7 +92,24 @@ class DERTimeSampler(BaseTimeSampler):
         return T(der_tau_to_t(tau, self.vocab_size))
 
 
-class CharTokenizer:
+class BaseTokenizer:
+    """Common interface for character-level and BPE tokenizers."""
+
+    @property
+    def vocab_size(self) -> int:
+        raise NotImplementedError
+
+    def encode(self, text: str) -> np.ndarray:
+        raise NotImplementedError
+
+    def decode(self, ids: np.ndarray | list[int]) -> str:
+        raise NotImplementedError
+
+    def save(self, path: str) -> None:
+        raise NotImplementedError
+
+
+class CharTokenizer(BaseTokenizer):
     """Deterministic character-level tokenizer with JSON serialization."""
 
     def __init__(self, chars: list[str]):
@@ -117,7 +136,7 @@ class CharTokenizer:
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"chars": self.chars}, f)
+            json.dump({"type": "char", "chars": self.chars}, f)
 
     @classmethod
     def load(cls, path: str) -> "CharTokenizer":
@@ -125,12 +144,156 @@ class CharTokenizer:
             return cls(json.load(f)["chars"])
 
 
+# Lossless GPT-2-style pre-tokenization pattern (preserves exact spaces, newlines, punctuation)
+_BPE_PATTERN = re.compile(
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+"
+)
+
+
+def _merge_ids(seq: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
+    a, b = pair
+    out: list[int] = []
+    i = 0
+    n = len(seq)
+    while i < n:
+        if i + 1 < n and seq[i] == a and seq[i + 1] == b:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(seq[i])
+            i += 1
+    return out
+
+
+class BPETokenizer(BaseTokenizer):
+    """
+    Lossless byte-level Byte Pair Encoding tokenizer (base 256 bytes + learned merges).
+
+    Uses frequency-weighted unique regex chunks + inverted pair index for sub-second training
+    in pure Python, and caches encoded pieces for fast corpus tokenization.
+    """
+
+    def __init__(self, merges: list[tuple[int, int]]):
+        self.merges: list[tuple[int, int]] = [(int(a), int(b)) for a, b in merges]
+        self._merge_rank: dict[tuple[int, int], int] = {
+            pair: rank for rank, pair in enumerate(self.merges)
+        }
+        self._id_to_bytes: list[bytes] = [bytes([i]) for i in range(256)]
+        for a, b in self.merges:
+            self._id_to_bytes.append(self._id_to_bytes[a] + self._id_to_bytes[b])
+        self._piece_cache: dict[str, list[int]] = {}
+
+    @classmethod
+    def from_text(cls, text: str, vocab_size: int = 512) -> "BPETokenizer":
+        if vocab_size < 256:
+            raise ValueError(f"BPETokenizer vocab_size must be >= 256, got {vocab_size}")
+        num_merges = vocab_size - 256
+        piece_counts = Counter(_BPE_PATTERN.findall(text))
+        word_seqs: list[list[int]] = [list(piece.encode("utf-8")) for piece in piece_counts]
+        word_freqs: list[int] = list(piece_counts.values())
+
+        pair_counts: dict[tuple[int, int], int] = defaultdict(int)
+        pair_to_words: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for w_idx, (seq, freq) in enumerate(zip(word_seqs, word_freqs, strict=True)):
+            for j in range(len(seq) - 1):
+                p = (seq[j], seq[j + 1])
+                pair_counts[p] += freq
+                pair_to_words[p].add(w_idx)
+
+        merges: list[tuple[int, int]] = []
+        for step in range(num_merges):
+            if not pair_counts:
+                break
+            best_pair, best_freq = max(pair_counts.items(), key=lambda kv: (kv[1], kv[0]))
+            if best_freq < 2:
+                break
+            new_id = 256 + step
+            merges.append(best_pair)
+
+            affected = list(pair_to_words.pop(best_pair, ()))
+            for w_idx in affected:
+                old_seq = word_seqs[w_idx]
+                freq = word_freqs[w_idx]
+                # Remove old pair contributions
+                for j in range(len(old_seq) - 1):
+                    p = (old_seq[j], old_seq[j + 1])
+                    if p in pair_counts:
+                        pair_counts[p] -= freq
+                        if pair_counts[p] <= 0:
+                            del pair_counts[p]
+                            pair_to_words.pop(p, None)
+                new_seq = _merge_ids(old_seq, best_pair, new_id)
+                word_seqs[w_idx] = new_seq
+                # Add updated pair contributions
+                for j in range(len(new_seq) - 1):
+                    p = (new_seq[j], new_seq[j + 1])
+                    pair_counts[p] += freq
+                    pair_to_words[p].add(w_idx)
+            pair_counts.pop(best_pair, None)
+
+        return cls(merges)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self._id_to_bytes)
+
+    def _encode_piece(self, piece: str) -> list[int]:
+        cached = self._piece_cache.get(piece)
+        if cached is not None:
+            return cached
+        seq = list(piece.encode("utf-8"))
+        rank_map = self._merge_rank
+        while len(seq) >= 2:
+            best_rank: int | None = None
+            best_pair: tuple[int, int] | None = None
+            for j in range(len(seq) - 1):
+                p = (seq[j], seq[j + 1])
+                r = rank_map.get(p)
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_pair = p
+            if best_pair is None or best_rank is None:
+                break
+            seq = _merge_ids(seq, best_pair, 256 + best_rank)
+        self._piece_cache[piece] = seq
+        return seq
+
+    def encode(self, text: str) -> np.ndarray:
+        ids: list[int] = []
+        for piece in _BPE_PATTERN.findall(text):
+            ids.extend(self._encode_piece(piece))
+        return np.array(ids, dtype=np.int32)
+
+    def decode(self, ids: np.ndarray | list[int]) -> str:
+        return b"".join(self._id_to_bytes[int(i)] for i in ids).decode("utf-8", errors="replace")
+
+    def save(self, path: str) -> None:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"type": "bpe", "merges": [[a, b] for a, b in self.merges]}, f)
+
+    @classmethod
+    def load(cls, path: str) -> "BPETokenizer":
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return cls([(int(a), int(b)) for a, b in data["merges"]])
+
+
+def load_tokenizer(path: str) -> BaseTokenizer:
+    """Load a CharTokenizer or BPETokenizer from JSON (auto-detecting tokenizer type)."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("type") == "bpe":
+        return BPETokenizer([(int(a), int(b)) for a, b in data["merges"]])
+    return CharTokenizer(data["chars"])
+
+
 class TextLoader:
     """
     Sequence dataloader yielding (tokens, None) batches of shape (batch_size, seq_len).
 
-    Uses a random epoch offset in [0, seq_len) when shuffle=True so chunk boundaries vary
-    across epochs without duplicating corpus storage.
+    Supports char-level ('char') and lossless byte-level BPE ('bpe') tokenizers with optional
+    on-disk caching of BPE vocabulary + tokenized corpus next to the source text file.
     """
 
     def __init__(
@@ -141,17 +304,24 @@ class TextLoader:
         shuffle: bool = True,
         train: bool = True,
         val_split: float = 0.1,
-        tokenizer: CharTokenizer | None = None,
+        tokenizer: BaseTokenizer | None = None,
+        tokenizer_type: str = "char",
+        vocab_size: int = 512,
+        cache: bool = True,
     ):
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
 
-        self.tokenizer = tokenizer or CharTokenizer.from_text(text)
-        all_ids = self.tokenizer.encode(text)
+        self.tokenizer, all_ids = self._load_or_build(
+            path,
+            tokenizer=tokenizer,
+            tokenizer_type=tokenizer_type,
+            vocab_size=vocab_size,
+            val_split=val_split,
+            cache=cache,
+        )
         split = int(len(all_ids) * (1.0 - val_split))
         self.tokens = all_ids[:split] if train else all_ids[split:]
         self.seq_len = seq_len
@@ -165,6 +335,53 @@ class TextLoader:
             raise ValueError(
                 f"Not enough tokens ({len(self.tokens)}) for batch_size={batch_size} x seq_len={seq_len}"
             )
+
+    @staticmethod
+    def _load_or_build(
+        path: str,
+        *,
+        tokenizer: BaseTokenizer | None,
+        tokenizer_type: str,
+        vocab_size: int,
+        val_split: float,
+        cache: bool,
+    ) -> tuple[BaseTokenizer, np.ndarray]:
+        if tokenizer is not None:
+            with open(path, encoding="utf-8") as f:
+                return tokenizer, tokenizer.encode(f.read())
+
+        if tokenizer_type == "char":
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            tok = CharTokenizer.from_text(text)
+            return tok, tok.encode(text)
+
+        if tokenizer_type == "bpe":
+            stem, _ = os.path.splitext(path)
+            vocab_cache = f"{stem}_bpe{vocab_size}_vocab.json"
+            tok_cache = f"{stem}_bpe{vocab_size}_tokens.npy"
+            src_mtime = os.path.getmtime(path)
+            if (
+                cache
+                and os.path.exists(vocab_cache)
+                and os.path.exists(tok_cache)
+                and os.path.getmtime(vocab_cache) >= src_mtime
+                and os.path.getmtime(tok_cache) >= src_mtime
+            ):
+                return BPETokenizer.load(vocab_cache), np.load(tok_cache).astype(np.int32)
+
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            # Fit BPE merges strictly on the training slice to avoid validation leakage
+            train_chars = int(len(text) * (1.0 - val_split))
+            tok = BPETokenizer.from_text(text[:train_chars], vocab_size=vocab_size)
+            all_ids = tok.encode(text)
+            if cache:
+                tok.save(vocab_cache)
+                np.save(tok_cache, all_ids)
+            return tok, all_ids
+
+        raise ValueError(f"Unknown tokenizer_type {tokenizer_type!r} (expected 'char' or 'bpe')")
 
     @property
     def vocab_size(self) -> int:
@@ -359,7 +576,7 @@ class SimplexVelocity(BaseNeuralNetwork):
 
 def sample_text(
     model: TextDiT,
-    tokenizer: CharTokenizer,
+    tokenizer: BaseTokenizer,
     num_samples: int = 4,
     *,
     seq_len: int | None = None,

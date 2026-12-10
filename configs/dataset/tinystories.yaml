@@ -1,0 +1,13 @@
+# @package _global_
+
+dataset:
+  name: "tinystories"
+  type: "text"
+  path: "dataset/tinystories/input.txt"
+  seq_len: 64
+  batch_size: 64
+  shuffle: true
+  train: true
+  val_split: 0.05
+  tokenizer: "bpe"
+  vocab_size: 1024

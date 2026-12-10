@@ -4,12 +4,14 @@ from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.language import (
+    BPETokenizer,
     CharTokenizer,
     DERTimeSampler,
     SimplexFlowObjective,
     TextDiT,
     TextLoader,
     der_time_grid,
+    load_tokenizer,
     sample_text,
     token_entropy,
 )
@@ -31,6 +33,43 @@ def test_char_tokenizer_roundtrip_and_serialization(tmp_path):
     loaded = CharTokenizer.load(vocab_file)
     assert loaded.chars == tok.chars
     assert loaded.decode(loaded.encode("world!")) == "world!"
+    assert isinstance(load_tokenizer(vocab_file), CharTokenizer)
+
+
+def test_bpe_tokenizer_lossless_roundtrip_and_loader_cache(tmp_path):
+    sample = (
+        "ROMEO:\nTo be, or not to be: that is the question!\n\n"
+        "JULIET:\nTo be, or not to be, my lord, that is the question.\n"
+    ) * 15
+    bpe = BPETokenizer.from_text(sample, vocab_size=280)
+    assert 256 < bpe.vocab_size <= 280
+    ids = bpe.encode(sample)
+    assert ids.dtype == np.int32
+    # Must strictly compress relative to raw UTF-8 byte length while decoding losslessly
+    assert len(ids) < len(sample.encode("utf-8"))
+    assert bpe.decode(ids) == sample
+
+    # JSON round-trip + auto-detection via load_tokenizer
+    vocab_file = str(tmp_path / "bpe_vocab.json")
+    bpe.save(vocab_file)
+    loaded = load_tokenizer(vocab_file)
+    assert isinstance(loaded, BPETokenizer)
+    assert loaded.vocab_size == bpe.vocab_size
+    assert loaded.decode(loaded.encode("Unseen chars: 42! \n\t")) == "Unseen chars: 42! \n\t"
+
+    # TextLoader with tokenizer_type="bpe" caches vocab + tokens on disk
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(sample * 4, encoding="utf-8")
+    loader1 = TextLoader(
+        str(corpus), seq_len=8, batch_size=4, tokenizer_type="bpe", vocab_size=275, cache=True
+    )
+    assert (tmp_path / "corpus_bpe275_vocab.json").exists()
+    assert (tmp_path / "corpus_bpe275_tokens.npy").exists()
+    loader2 = TextLoader(
+        str(corpus), seq_len=8, batch_size=4, tokenizer_type="bpe", vocab_size=275, cache=True
+    )
+    assert loader1.vocab_size == loader2.vocab_size == 275
+    assert np.array_equal(loader1.tokens, loader2.tokens)
 
 
 def test_text_loader_splits_and_batch_shapes(tmp_path):

@@ -9,3 +9,5 @@ dataset:
   shuffle: true
   train: true
   val_split: 0.1
+  tokenizer: "char"  # "char" or "bpe"
+  vocab_size: 512    # used when tokenizer="bpe"

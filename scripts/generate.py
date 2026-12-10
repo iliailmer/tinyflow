@@ -38,7 +38,7 @@ from PIL import Image
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
-from tinyflow.language import CharTokenizer, TextDiT, sample_text, token_entropy
+from tinyflow.language import TextDiT, load_tokenizer, sample_text, token_entropy
 from tinyflow.solver import uniform_time_grid
 from tinyflow.utils import to_display
 
@@ -368,7 +368,7 @@ def run_text_generation(cfg: DictConfig):
             f"Vocab file not found: {vocab_path} (set generation.vocab_path=...)"
         )
 
-    tokenizer = CharTokenizer.load(vocab_path)
+    tokenizer = load_tokenizer(vocab_path)
     seq_len = int(cfg.dataset.get("seq_len", 128))
     print(
         f"\nLoading TextDiT from {model_path} (vocab={tokenizer.vocab_size}, seq_len={seq_len})..."

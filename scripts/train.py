@@ -94,6 +94,8 @@ def create_dataloader(cfg: DictConfig):
             shuffle=cfg.dataset.get("shuffle", True),
             train=cfg.dataset.get("train", True),
             val_split=cfg.dataset.get("val_split", 0.1),
+            tokenizer_type=cfg.dataset.get("tokenizer", "char"),
+            vocab_size=int(cfg.dataset.get("vocab_size", 512)),
         )
 
     batch_size = cfg.dataset.get("batch_size", 32)

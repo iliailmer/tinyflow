@@ -38,7 +38,11 @@ from tinyflow.time_sampler import UniformTimeSampler
 from tinyflow.trainer import Trainer
 
 IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
-TEXT_SHAPES = {"tiny_shakespeare": (128, 65)}
+TEXT_SHAPES = {
+    "tiny_shakespeare": (128, 65),
+    "tiny_shakespeare_bpe": (64, 512),
+    "tinystories": (64, 1024),
+}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 KERNEL_LINE = re.compile(
     r"\*\*\*\s+\S+\s+\d+\s+(\S+).*?tm\s+([\d.]+)(us|ms|s)\s*/.*?\(\s*([\d.]+) (GFLOPS|TFLOPS)\s+([\d.]+)\|"
