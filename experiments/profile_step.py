@@ -26,6 +26,7 @@ from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.flow_map import MeanFlowObjective, ShortcutObjective
+from tinyflow.language import SimplexFlowObjective, TextDiT
 from tinyflow.losses import mse
 from tinyflow.nn import DiT, UNet
 from tinyflow.nn_utils.attention import SelfAttention
@@ -37,6 +38,7 @@ from tinyflow.time_sampler import UniformTimeSampler
 from tinyflow.trainer import Trainer
 
 IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
+TEXT_SHAPES = {"tiny_shakespeare": (128, 65)}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 KERNEL_LINE = re.compile(
     r"\*\*\*\s+\S+\s+\d+\s+(\S+).*?tm\s+([\d.]+)(us|ms|s)\s*/.*?\(\s*([\d.]+) (GFLOPS|TFLOPS)\s+([\d.]+)\|"
@@ -47,6 +49,34 @@ UNIT = {"us": 1e-6, "ms": 1e-3, "s": 1.0}
 def make_trainer(args):
     m = OmegaConf.load(f"configs/model/{args.model_config}.yaml").model
     m = OmegaConf.merge(m, OmegaConf.from_dotlist(args.set))
+    if m.type == "text_dit":
+        seq_len, vocab_size = TEXT_SHAPES[args.dataset]
+        model = TextDiT(
+            vocab_size=vocab_size,
+            seq_len=seq_len,
+            hidden_dim=m.hidden_dim,
+            depth=m.depth,
+            num_heads=m.num_heads,
+            mlp_dim=m.get("mlp_dim", None),
+            time_embed_dim=m.get("time_embed_dim", 256),
+            dropout=m.get("dropout", 0.0),
+            qk_norm=m.get("qk_norm", True),
+            zero_init=m.get("zero_init", True),
+            two_time=m.get("two_time", False),
+        )
+        trainer = Trainer(
+            model=model,
+            optim=Adam(get_parameters(model), lr=1e-4),
+            loss_fn=mse,
+            path=AffinePath(LinearScheduler()),
+            time_sampler=UniformTimeSampler(),
+            grad_clip=args.grad_clip,
+            sample_prior=lambda shape: T.randn(*shape, vocab_size),
+            objective=SimplexFlowObjective(vocab_size),
+        )
+        n_params = sum(p.numel() for p in get_parameters(model))
+        return trainer, (args.batch_size, seq_len), n_params
+
     channels, size = IMAGE_SHAPES[args.dataset]
     if m.type == "dit":
         two_time = m.get("two_time", False) or args.flow_map != "none"
@@ -99,6 +129,12 @@ def make_trainer(args):
 
 
 def inputs(trainer, shape):
+    if isinstance(trainer.model, TextDiT):
+        x = T(np.random.randint(0, trainer.model.vocab_size, size=shape, dtype=np.int32)).realize()
+        assert trainer.objective is not None
+        t, d = trainer.objective.sample_times(trainer.time_sampler, shape[0])
+        x_0 = T.randn(*shape, trainer.model.vocab_size).realize()
+        return x, t, x_0, None, d
     x = T.rand(*shape).realize()
     if trainer.objective is not None:
         t, d = trainer.objective.sample_times(trainer.time_sampler, shape[0])
@@ -166,11 +202,11 @@ class Recorder:
         return self.block(h) if isinstance(self.block, SelfAttention) else self.block(h, *args)
 
 
-def block_inputs(model: UNet | DiT, shape) -> list:
+def block_inputs(model: UNet | DiT | TextDiT, shape) -> list:
     """(name, block, input shape, time vector shape, extra args) of each block, in call order."""
     records = []
     groups = []
-    if isinstance(model, DiT):
+    if isinstance(model, (DiT, TextDiT)):
         groups.append(("blk", model.blocks))
     else:
         for i, stages in enumerate(model.encoder):
@@ -185,7 +221,8 @@ def block_inputs(model: UNet | DiT, shape) -> list:
     originals = [list(blocks) for _, blocks in groups]
     for prefix, blocks in groups:
         blocks[:] = [Recorder(f"{prefix}.{j}", b, records) for j, b in enumerate(blocks)]
-    model(T.randn(*shape), T.rand(shape[0], 1))
+    x_in = T.randn(*shape, model.vocab_size) if isinstance(model, TextDiT) else T.randn(*shape)
+    model(x_in, T.rand(shape[0], 1))
     for (_, blocks), original in zip(groups, originals, strict=True):
         blocks[:] = original
     return records
@@ -248,7 +285,7 @@ def print_layers(model, shape, repeats: int):
 def main():
     parser = argparse.ArgumentParser(description="Profile one training step.")
     parser.add_argument("--model-config", default="unet")
-    parser.add_argument("--dataset", default="cifar10", choices=list(IMAGE_SHAPES))
+    parser.add_argument("--dataset", default="cifar10", choices=[*IMAGE_SHAPES, *TEXT_SHAPES])
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--top", type=int, default=15)

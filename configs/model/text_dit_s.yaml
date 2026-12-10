@@ -1,0 +1,14 @@
+# @package _global_
+
+model:
+  name: "text_dit_s"
+  type: "text_dit"
+  hidden_dim: 384  # ~21.5M params with depth=8 (reuses DiTBlock + 1D RoPE)
+  depth: 8
+  num_heads: 6
+  mlp_dim: null  # defaults to 1024
+  time_embed_dim: 256
+  dropout: 0.0
+  qk_norm: true
+  zero_init: true
+  two_time: false

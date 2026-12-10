@@ -31,13 +31,14 @@ import sys
 import hydra
 import matplotlib.pyplot as plt
 import numpy as np
-from _common import create_model, create_sampler, get_value_range, seed_everything
+from _common import create_model, create_sampler, get_solver_cls, get_value_range, seed_everything
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
+from tinyflow.language import CharTokenizer, TextDiT, sample_text, token_entropy
 from tinyflow.solver import uniform_time_grid
 from tinyflow.utils import to_display
 
@@ -344,8 +345,90 @@ def run_moons_generation(cfg: DictConfig, animated: bool):
         generate_moons_grid(cfg, sampler)
 
 
+# --------------------------------------------------------------------------
+# Text datasets (Continuous Simplex Flow Matching / FLM)
+# --------------------------------------------------------------------------
+
+
+def _resolve_vocab_path(cfg: DictConfig, model_path: str) -> str:
+    if explicit := cfg.generation.get("vocab_path"):
+        return str(explicit)
+    stem, _ = os.path.splitext(model_path)
+    return f"{stem}_vocab.json"
+
+
+def run_text_generation(cfg: DictConfig):
+    """Load a TextDiT checkpoint and generate unconditional or prefix/suffix-infilled text."""
+    model_path = cfg.generation.model_path
+    if not model_path or not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    vocab_path = _resolve_vocab_path(cfg, model_path)
+    if not os.path.exists(vocab_path):
+        raise FileNotFoundError(
+            f"Vocab file not found: {vocab_path} (set generation.vocab_path=...)"
+        )
+
+    tokenizer = CharTokenizer.load(vocab_path)
+    seq_len = int(cfg.dataset.get("seq_len", 128))
+    print(
+        f"\nLoading TextDiT from {model_path} (vocab={tokenizer.vocab_size}, seq_len={seq_len})..."
+    )
+    model = create_model(cfg, vocab_size=tokenizer.vocab_size, seq_len=seq_len)
+    assert isinstance(model, TextDiT)
+    model.load_weights(model_path)
+
+    num_samples = int(cfg.generation.get("num_samples", 4))
+    num_steps = int(cfg.generation.get("num_steps", 50))
+    temperature = float(cfg.generation.get("temperature", 0.85))
+    time_schedule = str(cfg.generation.get("time_schedule", "der"))
+    prefix = cfg.generation.get("prefix")
+    suffix = cfg.generation.get("suffix")
+
+    prompt_ids = None
+    prompt_mask = None
+    if prefix or suffix:
+        ids = np.zeros((num_samples, seq_len), dtype=np.int32)
+        mask = np.zeros((num_samples, seq_len), dtype=bool)
+        if prefix:
+            p_enc = tokenizer.encode(str(prefix).replace("\\n", "\n"))
+            ids[:, : len(p_enc)] = p_enc
+            mask[:, : len(p_enc)] = True
+        if suffix:
+            s_enc = tokenizer.encode(str(suffix).replace("\\n", "\n"))
+            ids[:, seq_len - len(s_enc) :] = s_enc
+            mask[:, seq_len - len(s_enc) :] = True
+        prompt_ids, prompt_mask = ids, mask
+
+    texts, token_ids = sample_text(
+        model,
+        tokenizer,
+        num_samples=num_samples,
+        seq_len=seq_len,
+        num_steps=num_steps,
+        solver_cls=get_solver_cls(cfg),
+        temperature=temperature,
+        time_schedule=time_schedule,
+        prompt_ids=prompt_ids,
+        prompt_mask=prompt_mask,
+    )
+    ent = token_entropy(token_ids)
+
+    os.makedirs(cfg.generation.output_dir, exist_ok=True)
+    out_path = os.path.join(cfg.generation.output_dir, "generated_text.txt")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(
+            f"# steps={num_steps} temperature={temperature} schedule={time_schedule} "
+            f"entropy={ent:.3f} bits/char\n"
+        )
+        for i, text in enumerate(texts):
+            header = f"\n--- Sample {i + 1} ---\n"
+            f.write(header + text + "\n")
+            print(header + text)
+    print(f"\nSaved to {out_path} (entropy={ent:.3f} bits/char)")
+
+
 def main_impl(cfg: DictConfig):
-    """Resolve config, then dispatch to the moons or image generation path."""
+    """Resolve config, then dispatch to the moons, text, or image generation path."""
     animated = cfg.generation.get("animated", False)
 
     print("Configuration:")
@@ -357,6 +440,8 @@ def main_impl(cfg: DictConfig):
     dataset_type = cfg.dataset.get("type", cfg.dataset.name)
     if dataset_type == "moons":
         run_moons_generation(cfg, animated)
+    elif dataset_type == "text":
+        run_text_generation(cfg)
     else:
         run_image_generation(cfg, animated)
 

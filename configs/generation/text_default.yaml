@@ -1,0 +1,9 @@
+model_path: null
+vocab_path: null
+num_samples: 4
+num_steps: 50
+temperature: 0.85
+time_schedule: der
+prefix: null
+suffix: null
+output_dir: outputs/generated_text

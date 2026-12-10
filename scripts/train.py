@@ -38,6 +38,7 @@ from _common import (
     create_sampler,
     create_scheduler,
     create_time_sampler,
+    get_solver_cls,
     get_value_range,
     seed_everything,
 )
@@ -48,6 +49,13 @@ from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.dataloader import CIFAR10Loader, FashionMNISTLoader, MNISTLoader, MoonsLoader
+from tinyflow.language import (
+    SimplexFlowObjective,
+    TextDiT,
+    TextLoader,
+    sample_text,
+    token_entropy,
+)
 from tinyflow.losses import mse
 from tinyflow.path import AffinePath
 from tinyflow.solver import uniform_time_grid
@@ -78,6 +86,15 @@ def create_dataloader(cfg: DictConfig):
     dataset_type = cfg.dataset.get("type", cfg.dataset.name)
     if dataset_type == "moons":
         return MoonsLoader(n_samples=cfg.dataset.n_samples, noise=cfg.dataset.noise)
+    if dataset_type == "text":
+        return TextLoader(
+            path=cfg.dataset.get("path", "dataset/tiny_shakespeare/input.txt"),
+            seq_len=cfg.dataset.get("seq_len", 128),
+            batch_size=cfg.dataset.get("batch_size", 64),
+            shuffle=cfg.dataset.get("shuffle", True),
+            train=cfg.dataset.get("train", True),
+            val_split=cfg.dataset.get("val_split", 0.1),
+        )
 
     batch_size = cfg.dataset.get("batch_size", 32)
     flatten = cfg.dataset.get("flatten", False)
@@ -115,11 +132,19 @@ def create_dataloader(cfg: DictConfig):
     raise ValueError(f"Unknown dataset type: {dataset_type}")
 
 
-def create_trainer(cfg: DictConfig, model, time_sampler, optim, path, lr_scheduler=None) -> Trainer:
+def create_trainer(
+    cfg: DictConfig, model, time_sampler, optim, path, lr_scheduler=None, *, dataloader=None
+) -> Trainer:
     """Create Trainer from config."""
-    objective = create_flow_map_objective(cfg)
-    if objective is not None and not getattr(model, "two_time", False):
-        raise ValueError("training.flow_map requires a model with model.two_time=true")
+    sample_prior = None
+    if isinstance(dataloader, TextLoader):
+        vocab_size = dataloader.vocab_size
+        objective = SimplexFlowObjective(vocab_size)
+        sample_prior = lambda shape: T.randn(*shape, vocab_size)  # noqa: E731
+    else:
+        objective = create_flow_map_objective(cfg)
+        if objective is not None and not getattr(model, "two_time", False):
+            raise ValueError("training.flow_map requires a model with model.two_time=true")
     return Trainer(
         model=model,
         optim=optim,
@@ -132,13 +157,14 @@ def create_trainer(cfg: DictConfig, model, time_sampler, optim, path, lr_schedul
         grad_clip=cfg.training.get("grad_clip"),
         ot_pairing=cfg.training.get("ot_pairing", False),
         label_dropout=cfg.training.get("label_dropout", 0.1),
+        sample_prior=sample_prior,
         objective=objective,
     )
 
 
 def generate_model_name(cfg: DictConfig) -> str:
     """Generate model name from config."""
-    dataset = cfg.dataset.get("type", cfg.dataset.name)
+    dataset = cfg.dataset.name
     model_type = cfg.model.name
     scheduler = cfg.scheduler.type.replace("Scheduler", "").lower()
     time_sampler = cfg.time_sampler.type.lower()
@@ -168,10 +194,37 @@ def plot_loss(losses: list[float], output_dir: str) -> None:
     plt.close(fig)
 
 
-def generate_samples(cfg: DictConfig, dataset_type: str, model) -> None:
+def generate_samples(cfg: DictConfig, dataset_type: str, model, *, dataloader=None) -> None:
     """Generate post-training samples, save to output_dir, and log to MLflow."""
     output_dir = cfg.get("output_dir", "outputs")
-    time_grid = uniform_time_grid(round(1 / cfg.training.step_size))
+    num_steps = round(1 / cfg.training.step_size)
+    if dataset_type == "text":
+        assert isinstance(model, TextDiT) and isinstance(dataloader, TextLoader)
+        n = cfg.training.get("n_samples", 4)
+        temperature = float(cfg.training.get("temperature", 0.85))
+        time_schedule = str(cfg.training.get("time_schedule", "der"))
+        texts, token_ids = sample_text(
+            model,
+            dataloader.tokenizer,
+            num_samples=n,
+            num_steps=num_steps,
+            solver_cls=get_solver_cls(cfg),
+            temperature=temperature,
+            time_schedule=time_schedule,
+        )
+        ent = token_entropy(token_ids)
+        mlflow.log_metric("gen_token_entropy", ent)
+        os.makedirs(output_dir, exist_ok=True)
+        out_path = os.path.join(output_dir, "samples.txt")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(f"# steps={num_steps} temperature={temperature} entropy={ent:.3f} bits/char\n")
+            for i, text in enumerate(texts):
+                f.write(f"\n--- Sample {i + 1} ---\n{text}\n")
+        logger.info(f"Saved text samples to {out_path} (entropy={ent:.3f} bits/char)")
+        mlflow.log_artifact(out_path, "generated_text")
+        return
+
+    time_grid = uniform_time_grid(num_steps)
     num_plots = cfg.training.get("num_plots", 10)
     sampler = create_sampler(cfg, model, guidance_scale=cfg.training.get("guidance_scale", 1.0))
 
@@ -201,8 +254,12 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model) -> None:
 
 
 def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
-    """Unified training flow for 2D moons and image datasets."""
-    model = create_model(cfg)
+    """Unified training flow for 2D moons, image, and text datasets."""
+    dataloader = create_dataloader(cfg)
+    if isinstance(dataloader, TextLoader):
+        model = create_model(cfg, vocab_size=dataloader.vocab_size, seq_len=dataloader.seq_len)
+    else:
+        model = create_model(cfg)
     if init_weights := cfg.training.get("init_weights"):
         logger.info(f"Warm-starting weights from: {init_weights}")
         model.load_weights(init_weights, strict=False)
@@ -210,14 +267,16 @@ def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
     path = AffinePath(scheduler=scheduler)
 
     optim = Adam(get_parameters(model), lr=cfg.optimizer.lr)
-    dataloader = create_dataloader(cfg)
     accumulation = cfg.training.get("gradient_accumulation_steps", 1)
     num_epochs = cfg.training.num_epochs
     total_steps = num_epochs * len(dataloader) // accumulation
     lr_scheduler = create_lr_scheduler(cfg, optim, total_steps)
 
-    time_sampler = create_time_sampler(cfg)
-    trainer = create_trainer(cfg, model, time_sampler, optim, path, lr_scheduler)
+    vocab_size = dataloader.vocab_size if isinstance(dataloader, TextLoader) else None
+    time_sampler = create_time_sampler(cfg, vocab_size=vocab_size)
+    trainer = create_trainer(
+        cfg, model, time_sampler, optim, path, lr_scheduler, dataloader=dataloader
+    )
 
     checkpoint_every = cfg.training.get("checkpoint_every")
     log_interval = cfg.training.get("log_interval", 1)
@@ -245,6 +304,9 @@ def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
 
     if cfg.training.get("save_model", True):
         trainer.save_weights(model_name)
+        if isinstance(dataloader, TextLoader):
+            vocab_path = _with_suffix(model_name, "_vocab").replace(".safetensors", ".json")
+            dataloader.tokenizer.save(vocab_path)
     if num_epochs > start_epoch and (
         (checkpoint_every and num_epochs % checkpoint_every != 0)
         or cfg.training.get("save_state", False)
@@ -256,7 +318,7 @@ def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
 
     with trainer.ema_weights():
         if cfg.training.get("generate_samples", True):
-            generate_samples(cfg, dataset_type, model)
+            generate_samples(cfg, dataset_type, model, dataloader=dataloader)
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="config")

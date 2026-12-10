@@ -5,6 +5,7 @@ from omegaconf import DictConfig
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.flow_map import FlowMapObjective, MeanFlowObjective, ShortcutObjective
+from tinyflow.language import DERTimeSampler, TextDiT
 from tinyflow.nn import DiT, NeuralNetwork, UNet
 from tinyflow.nn_utils.lr_scheduler import (
     CosineAnnealingLR,
@@ -31,7 +32,7 @@ from tinyflow.time_sampler import (
 IMAGE_SHAPES = {"mnist": (1, 28), "fashion_mnist": (1, 28), "cifar10": (3, 32)}
 
 
-def create_model(cfg: DictConfig):
+def create_model(cfg: DictConfig, *, vocab_size: int | None = None, seq_len: int | None = None):
     """Create model from config."""
     model_type = cfg.model.type
     if model_type == "neural_network":
@@ -39,6 +40,26 @@ def create_model(cfg: DictConfig):
             in_dim=cfg.model.input_dim,
             time_embed_dim=cfg.model.time_embed_dim,
             out_dim=cfg.model.output_dim,
+            two_time=cfg.model.get("two_time", False),
+        )
+    if model_type == "text_dit":
+        v_size = vocab_size or cfg.model.get("vocab_size")
+        if not v_size:
+            raise ValueError(
+                "text_dit requires vocab_size (from TextLoader or cfg.model.vocab_size)"
+            )
+        s_len = seq_len or cfg.dataset.get("seq_len", 128)
+        return TextDiT(
+            vocab_size=int(v_size),
+            seq_len=int(s_len),
+            hidden_dim=cfg.model.hidden_dim,
+            depth=cfg.model.depth,
+            num_heads=cfg.model.num_heads,
+            mlp_dim=cfg.model.get("mlp_dim", None),
+            time_embed_dim=cfg.model.get("time_embed_dim", 256),
+            dropout=cfg.model.get("dropout", 0.0),
+            qk_norm=cfg.model.get("qk_norm", True),
+            zero_init=cfg.model.get("zero_init", True),
             two_time=cfg.model.get("two_time", False),
         )
 
@@ -80,7 +101,7 @@ def create_model(cfg: DictConfig):
     raise ValueError(f"Unknown model type: {model_type} with dataset type: {dataset_type}")
 
 
-def create_time_sampler(cfg: DictConfig) -> BaseTimeSampler:
+def create_time_sampler(cfg: DictConfig, *, vocab_size: int | None = None) -> BaseTimeSampler:
     """Create training time sampler from config."""
     sampler_type = cfg.time_sampler.type
     if sampler_type == "uniform":
@@ -91,6 +112,11 @@ def create_time_sampler(cfg: DictConfig) -> BaseTimeSampler:
         return ModeHeavyTailSampler(cfg.time_sampler.scale)
     if sampler_type == "cos":
         return CosSampler()
+    if sampler_type == "der":
+        v_size = vocab_size or cfg.time_sampler.get("vocab_size")
+        if not v_size:
+            raise ValueError("DER time sampler requires vocab_size (from TextLoader or config)")
+        return DERTimeSampler(int(v_size))
     raise ValueError(f"Unknown time sampler: {sampler_type}")
 
 
