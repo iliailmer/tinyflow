@@ -38,7 +38,13 @@ from PIL import Image
 from tinygrad.tensor import Tensor as T
 from tqdm import tqdm
 
-from tinyflow.language import TextDiT, load_tokenizer, sample_text, token_entropy
+from tinyflow.language import (
+    TextDiT,
+    load_tokenizer,
+    sample_text,
+    sample_text_flow_map,
+    token_entropy,
+)
 from tinyflow.solver import uniform_time_grid
 from tinyflow.utils import to_display
 
@@ -399,18 +405,31 @@ def run_text_generation(cfg: DictConfig):
             mask[:, seq_len - len(s_enc) :] = True
         prompt_ids, prompt_mask = ids, mask
 
-    texts, token_ids = sample_text(
-        model,
-        tokenizer,
-        num_samples=num_samples,
-        seq_len=seq_len,
-        num_steps=num_steps,
-        solver_cls=get_solver_cls(cfg),
-        temperature=temperature,
-        time_schedule=time_schedule,
-        prompt_ids=prompt_ids,
-        prompt_mask=prompt_mask,
-    )
+    if getattr(model, "two_time", False) and cfg.solver.type == "flow_map":
+        texts, token_ids = sample_text_flow_map(
+            model,
+            tokenizer,
+            num_samples=num_samples,
+            seq_len=seq_len,
+            num_steps=num_steps,
+            temperature=temperature,
+            time_schedule=time_schedule,
+            prompt_ids=prompt_ids,
+            prompt_mask=prompt_mask,
+        )
+    else:
+        texts, token_ids = sample_text(
+            model,
+            tokenizer,
+            num_samples=num_samples,
+            seq_len=seq_len,
+            num_steps=num_steps,
+            solver_cls=get_solver_cls(cfg),
+            temperature=temperature,
+            time_schedule=time_schedule,
+            prompt_ids=prompt_ids,
+            prompt_mask=prompt_mask,
+        )
     ent = token_entropy(token_ids)
 
     os.makedirs(cfg.generation.output_dir, exist_ok=True)

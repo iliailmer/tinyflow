@@ -7,12 +7,14 @@ from tinyflow.language import (
     BPETokenizer,
     CharTokenizer,
     DERTimeSampler,
+    SimplexFlowMapObjective,
     SimplexFlowObjective,
     TextDiT,
     TextLoader,
     der_time_grid,
     load_tokenizer,
     sample_text,
+    sample_text_flow_map,
     token_entropy,
 )
 from tinyflow.path import AffinePath
@@ -199,3 +201,97 @@ def test_simplex_flow_trains_generates_and_infills():
         prompt_mask=prompt_mask,
     )
     assert all(text == phrase for text in infilled)
+
+
+def test_fmlm_simplex_convex_semigroup_and_few_step_distillation(tmp_path):
+    # 1. Verify exact simplex semigroup algebra on non-uniform DER grid
+    grid = der_time_grid(8, vocab_size=65)
+    rng = np.random.default_rng(0)
+    x_s = rng.standard_normal((2, 4, 65)).astype(np.float32)
+    p1 = np.exp(rng.standard_normal((2, 4, 65)).astype(np.float32))
+    p1 /= p1.sum(axis=-1, keepdims=True)
+    p2 = np.exp(rng.standard_normal((2, 4, 65)).astype(np.float32))
+    p2 /= p2.sum(axis=-1, keepdims=True)
+
+    for s, m, t in [
+        (grid[0], grid[2], grid[4]),
+        (grid[2], grid[4], grid[6]),
+        (grid[4], grid[6], 1.0),
+    ]:
+        r1 = (m - s) / (1.0 - s)
+        x_m = (1.0 - r1) * x_s + r1 * p1
+        x_t_two = (
+            p2
+            if t >= 1.0 - 1e-6
+            else (1.0 - (t - m) / (1.0 - m)) * x_m + ((t - m) / (1.0 - m)) * p2
+        )
+        alpha = ((1.0 - t) * (m - s)) / ((1.0 - m) * (t - s))
+        p_boot = alpha * p1 + (1.0 - alpha) * p2
+        x_t_one = (
+            p_boot
+            if t >= 1.0 - 1e-6
+            else (1.0 - (t - s) / (1.0 - s)) * x_s + ((t - s) / (1.0 - s)) * p_boot
+        )
+        np.testing.assert_allclose(x_t_one, x_t_two, atol=1e-5)
+
+    # 2. Train base FLM teacher on toy phrase, then distill into 1-NFE / 2-NFE FMLM
+    T.manual_seed(0)
+    np.random.seed(0)
+    phrase = "to be or"
+    tok = CharTokenizer.from_text(phrase)
+    seq = tok.encode(phrase)
+    batch = np.tile(seq[None, :], (16, 1))
+    loader = [(batch, None)]
+
+    teacher = TextDiT(
+        vocab_size=tok.vocab_size,
+        seq_len=len(seq),
+        hidden_dim=32,
+        depth=2,
+        num_heads=2,
+        time_embed_dim=32,
+    )
+    Trainer(
+        model=teacher,
+        optim=Adam(get_parameters(teacher), lr=5e-3),
+        path=AffinePath(LinearScheduler()),
+        time_sampler=UniformTimeSampler(),
+        grad_clip=1.0,
+        sample_prior=lambda shape: T.randn(*shape, tok.vocab_size),
+        objective=SimplexFlowObjective(tok.vocab_size),
+    ).train(loader, num_epochs=50)
+    ckpt = str(tmp_path / "flm_teacher.safetensors")
+    teacher.save_weights(ckpt)
+
+    student = TextDiT(
+        vocab_size=tok.vocab_size,
+        seq_len=len(seq),
+        hidden_dim=32,
+        depth=2,
+        num_heads=2,
+        time_embed_dim=32,
+        two_time=True,
+    )
+    student.load_weights(ckpt, strict=False)
+    obj = SimplexFlowMapObjective(
+        vocab_size=tok.vocab_size,
+        max_steps=8,
+        bootstrap_fraction=0.5,
+        teacher=teacher,
+        teacher_temperature=0.5,
+        time_schedule="der",
+    )
+    hist = Trainer(
+        model=student,
+        optim=Adam(get_parameters(student), lr=1e-3),
+        path=AffinePath(LinearScheduler()),
+        time_sampler=DERTimeSampler(tok.vocab_size),
+        grad_clip=1.0,
+        sample_prior=lambda shape: T.randn(*shape, tok.vocab_size),
+        objective=obj,
+    ).train(loader, num_epochs=30)
+    assert hist[-1]["loss"] < 0.1
+
+    for nfe in (1, 2, 4):
+        texts, _ = sample_text_flow_map(student, tok, num_samples=4, num_steps=nfe, temperature=1.0)
+        assert all(text == phrase for text in texts)

@@ -10,6 +10,7 @@ from functools import lru_cache
 
 import numpy as np
 from tinygrad import nn
+from tinygrad.helpers import Context
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.flow_map import FlowMapObjective
@@ -527,6 +528,148 @@ class SimplexFlowObjective(FlowMapObjective):
         return logits.reshape(-1, self.vocab_size).sparse_categorical_crossentropy(x.reshape(-1))
 
 
+class SimplexFlowMapObjective(FlowMapObjective):
+    """
+    Flow Map Language Model (FMLM, Lee et al. 2026) distillation objective on the probability simplex.
+
+    For a two-time denoiser predicting simplex probabilities p_theta(x_s, s, d) = softmax(logits),
+    the linear-interpolation flow map over any jump s -> t = s + d is:
+        X_{s, t}(x_s) = ((1 - t) / (1 - s)) * x_s + ((t - s) / (1 - s)) * p_theta(x_s, s, t - s).
+
+    Composing two half-jumps (s -> m -> t) on a DER or uniform dyadic grid yields an exact
+    convex combination on the simplex:
+        p_boot = alpha * p_1 + (1 - alpha) * p_2,  alpha = (1 - t)(m - s) / ((1 - m)(t - s)).
+
+    When a frozen teacher FLM is provided, it anchors d = 0 and base-level half-steps (optionally
+    with baked teacher_temperature < 1.0) so few-step distillation avoids online self-bootstrap drift.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int,
+        *,
+        max_steps: int = 32,
+        bootstrap_fraction: float = 0.5,
+        teacher: TextDiT | None = None,
+        teacher_temperature: float = 1.0,
+        time_schedule: str = "der",
+    ):
+        super().__init__(bootstrap_fraction=bootstrap_fraction, cfg_scale=1.0)
+        if max_steps < 2 or (max_steps & (max_steps - 1)) != 0:
+            raise ValueError(f"max_steps must be a power of 2 >= 2, got {max_steps}")
+        if teacher_temperature <= 0:
+            raise ValueError(f"teacher_temperature must be positive, got {teacher_temperature}")
+        self.vocab_size = vocab_size
+        self.max_steps = max_steps
+        self._num_levels = int(math.log2(max_steps))
+        self.teacher = teacher
+        self.teacher_temperature = teacher_temperature
+        if time_schedule == "der":
+            self._grid = np.asarray(der_time_grid(max_steps, vocab_size), dtype=np.float32)
+        elif time_schedule == "uniform":
+            self._grid = np.asarray(uniform_time_grid(max_steps), dtype=np.float32)
+        else:
+            raise ValueError(
+                f"Unknown time_schedule {time_schedule!r} (expected 'der' or 'uniform')"
+            )
+
+    def sample_times(self, time_sampler: BaseTimeSampler, batch_size: int) -> tuple[T, T]:
+        b_fm, b_boot = self._split_sizes(batch_size)
+        t_fm = time_sampler.sample(b_fm, 1).numpy() if b_fm > 0 else np.empty((0, 1), np.float32)
+        d_fm = np.zeros((b_fm, 4), np.float32)
+
+        levels = np.random.randint(1, self._num_levels + 1, size=(b_boot,))
+        half_steps = 1 << (levels - 1)
+        full_steps = 2 * half_steps
+        num_slots = self.max_steps // full_steps
+        slots = np.floor(np.random.rand(b_boot) * num_slots).astype(np.int64) * full_steps
+
+        s = self._grid[slots]
+        m = self._grid[slots + half_steps]
+        t_end = self._grid[slots + full_steps]
+        d_boot = np.stack(
+            [t_end - s, m - s, t_end - m, (half_steps == 1).astype(np.float32)],
+            axis=-1,
+        ).astype(np.float32)
+
+        t_all = np.concatenate([t_fm, s[:, None]], axis=0).astype(np.float32)
+        d_all = np.concatenate([d_fm, d_boot], axis=0).astype(np.float32)
+        return T(t_all).realize(), T(d_all).realize()
+
+    def _eval_target_probs(
+        self, model: BaseNeuralNetwork, x_in: T, t_in: T, d_in: T, is_base: T
+    ) -> T:
+        p_stu = model(x_in, t_in, d=d_in).softmax(axis=-1)  # pyright: ignore
+        if self.teacher is None:
+            return p_stu
+        p_tea = (self.teacher(x_in, t_in) / self.teacher_temperature).softmax(axis=-1)
+        mask = is_base.reshape(-1, 1, 1)
+        return mask * p_tea + (1.0 - mask) * p_stu
+
+    def loss(
+        self,
+        model: BaseNeuralNetwork,
+        path: Path,
+        x: T,
+        t: T,
+        d: T,
+        x_0: T,
+        cond: T | None,
+        loss_fn: Callable,
+    ) -> T:
+        b_fm, _ = self._split_sizes(int(x.shape[0]))
+        d_full = d[:, 0:1]
+        d_h1 = d[:, 1:2]
+        d_h2 = d[:, 2:3]
+        is_base = d[:, 3:4]
+
+        x_1 = x.one_hot(self.vocab_size).cast("float32")
+        x_t, _ = path.sample(x_1=x_1, t=t, x_0=x_0)
+
+        x_b = x_t[b_fm:]
+        s_b = t[b_fm:]
+        d_full_b = d_full[b_fm:]
+        d_h1_b = d_h1[b_fm:]
+        d_h2_b = d_h2[b_fm:]
+        is_base_b = is_base[b_fm:]
+        m_b = s_b + d_h1_b
+        t_end_b = s_b + d_full_b
+
+        d_q1 = (1.0 - is_base_b) * d_h1_b
+        d_q2 = (1.0 - is_base_b) * d_h2_b
+
+        with Context(TRAINING=0):
+            p1 = self._eval_target_probs(model, x_b, s_b, d_q1, is_base_b)
+            ratio1 = (d_h1_b / (1.0 - s_b).maximum(1e-5)).reshape(-1, 1, 1)
+            x_m = (1.0 - ratio1) * x_b + ratio1 * p1
+            p2 = self._eval_target_probs(model, x_m, m_b, d_q2, is_base_b)
+            alpha = (
+                (((1.0 - t_end_b) * d_h1_b) / ((1.0 - m_b) * d_full_b).maximum(1e-6))
+                .clip(0.0, 1.0)
+                .reshape(-1, 1, 1)
+            )
+            p_boot = (alpha * p1 + (1.0 - alpha) * p2).detach().contiguous().realize()
+
+            if b_fm > 0:
+                if self.teacher is not None:
+                    p_fm = (
+                        (self.teacher(x_t[:b_fm], t[:b_fm]) / self.teacher_temperature)
+                        .softmax(axis=-1)
+                        .detach()
+                        .contiguous()
+                        .realize()
+                    )
+                else:
+                    p_fm = x_1[:b_fm]
+                p_target = p_fm.cat(p_boot, dim=0)
+            else:
+                p_target = p_boot
+
+        logits = model(x_t, t, d=d_full)  # pyright: ignore
+        log_q = logits.log_softmax(axis=-1)
+        return (p_target * ((p_target + 1e-8).log() - log_q)).sum(axis=-1).mean()
+
+
 class SimplexVelocity(BaseNeuralNetwork):
     """
     Converts a logit-predicting TextDiT denoiser into an ODE velocity field on R^{L x V}:
@@ -610,6 +753,65 @@ def sample_text(
         raise ValueError(f"Unknown time_schedule {time_schedule!r} (expected 'der' or 'uniform')")
     x_1 = Sampler(vel, solver_cls).sample(x_0, t_grid, jit=jit)
     token_ids = x_1.argmax(axis=-1).numpy().astype(np.int32)
+    texts = [tokenizer.decode(row) for row in token_ids]
+    return texts, token_ids
+
+
+def sample_text_flow_map(
+    model: TextDiT,
+    tokenizer: BaseTokenizer,
+    num_samples: int = 4,
+    *,
+    seq_len: int | None = None,
+    num_steps: int = 4,
+    temperature: float = 1.0,
+    time_schedule: str = "der",
+    prompt_ids: np.ndarray | None = None,
+    prompt_mask: np.ndarray | None = None,
+) -> tuple[list[str], np.ndarray]:
+    """Generate text in 1-to-N steps using a distilled two-time TextDiT flow map (FMLM)."""
+    if not getattr(model, "two_time", False):
+        raise ValueError("sample_text_flow_map requires a TextDiT with two_time=True")
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+    length = seq_len or model.seq_len
+    x_0 = T.randn(num_samples, length, model.vocab_size).realize()
+
+    if time_schedule == "der":
+        t_grid = der_time_grid(num_steps, model.vocab_size)
+    elif time_schedule == "uniform":
+        t_grid = uniform_time_grid(num_steps)
+    else:
+        raise ValueError(f"Unknown time_schedule {time_schedule!r} (expected 'der' or 'uniform')")
+
+    e_prompt: T | None = None
+    p_mask: T | None = None
+    if prompt_ids is not None and prompt_mask is not None:
+        e_prompt = (
+            T(np.asarray(prompt_ids, dtype=np.int32))
+            .one_hot(model.vocab_size)
+            .cast("float32")
+            .realize()
+        )
+        p_mask = T(np.asarray(prompt_mask, dtype=bool)).reshape(num_samples, length, 1).realize()
+
+    x = x_0
+    with Context(TRAINING=0):
+        for s_val, t_val in zip(t_grid[:-1], t_grid[1:], strict=True):
+            s_t = T.full((num_samples, 1), s_val, dtype="float32").realize()
+            d_t = T.full((num_samples, 1), t_val - s_val, dtype="float32").realize()
+            probs = (model(x, s_t, d=d_t) / temperature).softmax(axis=-1)
+            if t_val >= 1.0 - 1e-6:
+                x = probs
+            else:
+                ratio = (t_val - s_val) / max(1.0 - s_val, 1e-5)
+                x = (1.0 - ratio) * x + ratio * probs
+            if p_mask is not None and e_prompt is not None:
+                x_clamped = (1.0 - t_val) * x_0 + t_val * e_prompt
+                x = p_mask.where(x_clamped, x)
+            x = x.realize()
+
+    token_ids = x.argmax(axis=-1).numpy().astype(np.int32)
     texts = [tokenizer.decode(row) for row in token_ids]
     return texts, token_ids
 

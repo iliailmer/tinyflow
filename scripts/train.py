@@ -50,10 +50,12 @@ from tinygrad.tensor import Tensor as T
 
 from tinyflow.dataloader import CIFAR10Loader, FashionMNISTLoader, MNISTLoader, MoonsLoader
 from tinyflow.language import (
+    SimplexFlowMapObjective,
     SimplexFlowObjective,
     TextDiT,
     TextLoader,
     sample_text,
+    sample_text_flow_map,
     token_entropy,
 )
 from tinyflow.losses import mse
@@ -141,7 +143,37 @@ def create_trainer(
     sample_prior = None
     if isinstance(dataloader, TextLoader):
         vocab_size = dataloader.vocab_size
-        objective = SimplexFlowObjective(vocab_size)
+        if cfg.training.get("flow_map") in ("fmlm", "shortcut"):
+            if not getattr(model, "two_time", False):
+                raise ValueError("FMLM distillation requires model.two_time=true")
+            teacher = None
+            teacher_path = cfg.training.get("teacher_weights") or cfg.training.get("init_weights")
+            if teacher_path and cfg.training.get("frozen_teacher", True):
+                logger.info(f"Loading frozen FLM teacher from: {teacher_path}")
+                teacher = TextDiT(
+                    vocab_size=vocab_size,
+                    seq_len=dataloader.seq_len,
+                    hidden_dim=cfg.model.hidden_dim,
+                    depth=cfg.model.depth,
+                    num_heads=cfg.model.num_heads,
+                    mlp_dim=cfg.model.get("mlp_dim", None),
+                    time_embed_dim=cfg.model.get("time_embed_dim", 256),
+                    dropout=0.0,
+                    qk_norm=cfg.model.get("qk_norm", True),
+                    zero_init=cfg.model.get("zero_init", True),
+                    two_time=False,
+                )
+                teacher.load_weights(str(teacher_path))
+            objective = SimplexFlowMapObjective(
+                vocab_size=vocab_size,
+                max_steps=int(cfg.training.get("flow_map_max_steps", 32)),
+                bootstrap_fraction=float(cfg.training.get("flow_map_bootstrap", 0.5)),
+                teacher=teacher,
+                teacher_temperature=float(cfg.training.get("teacher_temperature", 1.0)),
+                time_schedule=str(cfg.training.get("time_schedule", "der")),
+            )
+        else:
+            objective = SimplexFlowObjective(vocab_size)
         sample_prior = lambda shape: T.randn(*shape, vocab_size)  # noqa: E731
     else:
         objective = create_flow_map_objective(cfg)
@@ -205,6 +237,34 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model, *, dataloader=No
         n = cfg.training.get("n_samples", 4)
         temperature = float(cfg.training.get("temperature", 0.85))
         time_schedule = str(cfg.training.get("time_schedule", "der"))
+        os.makedirs(output_dir, exist_ok=True)
+        out_path = os.path.join(output_dir, "samples.txt")
+        if getattr(model, "two_time", False) and cfg.training.get("flow_map") in (
+            "fmlm",
+            "shortcut",
+        ):
+            with open(out_path, "w", encoding="utf-8") as f:
+                for nfe in (1, 2, 4, 8):
+                    texts, token_ids = sample_text_flow_map(
+                        model,
+                        dataloader.tokenizer,
+                        num_samples=n,
+                        num_steps=nfe,
+                        temperature=temperature,
+                        time_schedule=time_schedule,
+                    )
+                    ent = token_entropy(token_ids)
+                    mlflow.log_metric(f"gen_token_entropy_nfe{nfe}", ent)
+                    f.write(
+                        f"=== FMLM {nfe}-NFE | temperature={temperature} | entropy={ent:.3f} bits/tok ===\n"
+                    )
+                    for i, text in enumerate(texts):
+                        f.write(f"\n--- Sample {i + 1} ---\n{text}\n")
+                    f.write("\n")
+            logger.info(f"Saved FMLM 1/2/4/8-NFE text samples to {out_path}")
+            mlflow.log_artifact(out_path, "generated_text")
+            return
+
         texts, token_ids = sample_text(
             model,
             dataloader.tokenizer,
@@ -216,13 +276,11 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model, *, dataloader=No
         )
         ent = token_entropy(token_ids)
         mlflow.log_metric("gen_token_entropy", ent)
-        os.makedirs(output_dir, exist_ok=True)
-        out_path = os.path.join(output_dir, "samples.txt")
         with open(out_path, "w", encoding="utf-8") as f:
-            f.write(f"# steps={num_steps} temperature={temperature} entropy={ent:.3f} bits/char\n")
+            f.write(f"# steps={num_steps} temperature={temperature} entropy={ent:.3f} bits/tok\n")
             for i, text in enumerate(texts):
                 f.write(f"\n--- Sample {i + 1} ---\n{text}\n")
-        logger.info(f"Saved text samples to {out_path} (entropy={ent:.3f} bits/char)")
+        logger.info(f"Saved text samples to {out_path} (entropy={ent:.3f} bits/tok)")
         mlflow.log_artifact(out_path, "generated_text")
         return
 

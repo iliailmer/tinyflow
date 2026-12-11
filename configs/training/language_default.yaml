@@ -23,3 +23,8 @@ training:
   resume: null
   init_weights: null
   flow_map: null
+  flow_map_max_steps: 32
+  flow_map_bootstrap: 0.5
+  frozen_teacher: true
+  teacher_weights: null
+  teacher_temperature: 1.0
