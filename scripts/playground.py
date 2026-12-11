@@ -112,6 +112,24 @@ def _preset_registry() -> dict[str, dict[str, Any]]:
             "solvers": ["flow_map", "euler", "heun"],
             "classes": CIFAR10_CLASSES,
         },
+        "fmlm_tinystories_bpe": {
+            "id": "fmlm_tinystories_bpe",
+            "modality": "text",
+            "name": "TextDiT-S FMLM (TinyStories BPE-1024, 1–8 NFE)",
+            "description": "Distilled two-time Flow Map Language Model (10 ep from FLM teacher, 1–8 step generation)",
+            "checkpoint": str(
+                ROOT_DIR / "weights/fmlm10_tinystories_bpe1024_text_dit_s.safetensors"
+            ),
+            "vocab_path": str(
+                ROOT_DIR / "weights/fmlm10_tinystories_bpe1024_text_dit_s_vocab.json"
+            ),
+            "seq_len": 64,
+            "two_time": True,
+            "default_solver": "flow_map",
+            "default_steps": 4,
+            "default_temperature": 0.8,
+            "solvers": ["flow_map", "euler", "heun"],
+        },
         "flm_tinystories_bpe": {
             "id": "flm_tinystories_bpe",
             "modality": "text",
@@ -230,6 +248,7 @@ def _load_preset(model_id: str) -> tuple[dict[str, Any], Any]:
             time_embed_dim=256,
             qk_norm=True,
             zero_init=True,
+            two_time=bool(meta.get("two_time", False)),
         )
         model.load_weights(ckpt)
         bundle = (model, tokenizer)
@@ -444,7 +463,7 @@ def generate_images(req: ImageGenerateRequest) -> dict[str, Any]:
 
 @app.post("/api/text/generate")
 def generate_text(req: TextGenerateRequest) -> dict[str, Any]:
-    if req.solver not in ("euler", "heun", "midpoint"):
+    if req.solver not in ("euler", "heun", "midpoint", "flow_map"):
         raise HTTPException(status_code=400, detail=f"Unsupported text solver: {req.solver}")
 
     with _GPU_LOCK:
@@ -489,14 +508,6 @@ def generate_text(req: TextGenerateRequest) -> dict[str, Any]:
         p_tok = T(prompt_ids).realize() if has_prompt else None
         p_mask = T(prompt_mask).realize() if has_prompt else None
 
-        vel = SimplexVelocity(
-            model,
-            temperature=req.temperature,
-            prompt_tokens=p_tok,
-            prompt_mask=p_mask,
-            x_0=x_0,
-        )
-
         if req.time_schedule == "der":
             t_grid = der_time_grid(req.num_steps, vocab_size)
         elif req.time_schedule == "uniform":
@@ -504,43 +515,107 @@ def generate_text(req: TextGenerateRequest) -> dict[str, Any]:
         else:
             raise HTTPException(status_code=400, detail=f"Unknown schedule: {req.time_schedule}")
 
-        sampler = Sampler(vel, SOLVERS[req.solver])
-        snapshots_raw = sampler.sample_snapshots(
-            x_0,
-            t_grid,
-            num_snapshots=req.num_snapshots,
-            jit=req.num_steps >= 4,
-        )
-
         snapshots: list[dict[str, Any]] = []
         final_ids = np.zeros((1, seq_len), dtype=np.int32)
-        for t_val, arr in snapshots_raw:
-            if t_val >= 1.0 - 1e-6:
-                x1_arr = arr[0]
-                ids = x1_arr.argmax(axis=-1).astype(np.int32)
-                ex = np.exp((x1_arr - x1_arr.max(axis=-1, keepdims=True)) * 4.0)
-                conf = (ex.max(axis=-1) / ex.sum(axis=-1)).astype(np.float32)
-                final_ids = ids[None, :]
-            else:
-                x_cur = T(arr).realize()
-                t_batch = T(np.array([[t_val]], dtype=np.float32)).realize()
-                logits = model(x_cur, t_batch)
-                probs = (logits / req.temperature).softmax(axis=-1).numpy()[0]
-                ids = probs.argmax(axis=-1).astype(np.int32)
-                conf = probs.max(axis=-1)
+
+        if req.solver == "flow_map":
+            if not getattr(model, "two_time", False):
+                raise HTTPException(
+                    status_code=400,
+                    detail="flow_map solver requires a two-time FMLM model (e.g. fmlm_tinystories_bpe)",
+                )
+            e_prompt = (
+                T(prompt_ids).one_hot(vocab_size).cast("float32").realize() if has_prompt else None
+            )
+            p_mask_bc = T(prompt_mask).reshape(1, seq_len, 1).realize() if has_prompt else None
+            x_cur = x_0
+            # Initial t=0 prediction
+            s0 = T.zeros(1, 1).realize()
+            d0 = T.full((1, 1), t_grid[1] - t_grid[0], dtype="float32").realize()
+            probs0 = (model(x_cur, s0, d=d0) / req.temperature).softmax(axis=-1).numpy()[0]
+            ids0 = probs0.argmax(axis=-1).astype(np.int32)
+            conf0 = probs0.max(axis=-1)
+            if has_prompt:
+                ids0[prompt_mask[0]] = prompt_ids[0, prompt_mask[0]]
+                conf0[prompt_mask[0]] = 1.0
+            snapshots.append(
+                {
+                    "t": 0.0,
+                    "text": tokenizer.decode(ids0),
+                    "tokens": [tokenizer.decode([int(tok_id)]) for tok_id in ids0],
+                    "confidences": [round(float(c), 3) for c in conf0],
+                }
+            )
+            for s_val, t_val in zip(t_grid[:-1], t_grid[1:], strict=True):
+                s_t = T.full((1, 1), s_val, dtype="float32").realize()
+                d_t = T.full((1, 1), t_val - s_val, dtype="float32").realize()
+                probs_t = (model(x_cur, s_t, d=d_t) / req.temperature).softmax(axis=-1)
+                if t_val >= 1.0 - 1e-6:
+                    x_cur = probs_t
+                else:
+                    ratio = (t_val - s_val) / max(1.0 - s_val, 1e-5)
+                    x_cur = (1.0 - ratio) * x_cur + ratio * probs_t
+                if p_mask_bc is not None and e_prompt is not None:
+                    x_cur = p_mask_bc.where((1.0 - t_val) * x_0 + t_val * e_prompt, x_cur)
+                x_cur = x_cur.realize()
+                probs_np = probs_t.numpy()[0]
+                ids = probs_np.argmax(axis=-1).astype(np.int32)
+                conf = probs_np.max(axis=-1)
                 if has_prompt:
                     ids[prompt_mask[0]] = prompt_ids[0, prompt_mask[0]]
                     conf[prompt_mask[0]] = 1.0
-            snapshots.append(
-                {
-                    "t": round(float(t_val), 4),
-                    "text": tokenizer.decode(ids),
-                    "tokens": [tokenizer.decode([int(tok_id)]) for tok_id in ids],
-                    "confidences": [round(float(c), 3) for c in conf],
-                }
+                final_ids = ids[None, :]
+                snapshots.append(
+                    {
+                        "t": round(float(t_val), 4),
+                        "text": tokenizer.decode(ids),
+                        "tokens": [tokenizer.decode([int(tok_id)]) for tok_id in ids],
+                        "confidences": [round(float(c), 3) for c in conf],
+                    }
+                )
+            nfe_per_step = 1
+        else:
+            vel = SimplexVelocity(
+                model,
+                temperature=req.temperature,
+                prompt_tokens=p_tok,
+                prompt_mask=p_mask,
+                x_0=x_0,
             )
+            sampler = Sampler(vel, SOLVERS[req.solver])
+            snapshots_raw = sampler.sample_snapshots(
+                x_0,
+                t_grid,
+                num_snapshots=req.num_snapshots,
+                jit=req.num_steps >= 4,
+            )
+            for t_val, arr in snapshots_raw:
+                if t_val >= 1.0 - 1e-6:
+                    x1_arr = arr[0]
+                    ids = x1_arr.argmax(axis=-1).astype(np.int32)
+                    ex = np.exp((x1_arr - x1_arr.max(axis=-1, keepdims=True)) * 4.0)
+                    conf = (ex.max(axis=-1) / ex.sum(axis=-1)).astype(np.float32)
+                    final_ids = ids[None, :]
+                else:
+                    x_cur = T(arr).realize()
+                    t_batch = T(np.array([[t_val]], dtype=np.float32)).realize()
+                    logits = model(x_cur, t_batch)
+                    probs = (logits / req.temperature).softmax(axis=-1).numpy()[0]
+                    ids = probs.argmax(axis=-1).astype(np.int32)
+                    conf = probs.max(axis=-1)
+                    if has_prompt:
+                        ids[prompt_mask[0]] = prompt_ids[0, prompt_mask[0]]
+                        conf[prompt_mask[0]] = 1.0
+                snapshots.append(
+                    {
+                        "t": round(float(t_val), 4),
+                        "text": tokenizer.decode(ids),
+                        "tokens": [tokenizer.decode([int(tok_id)]) for tok_id in ids],
+                        "confidences": [round(float(c), 3) for c in conf],
+                    }
+                )
+            nfe_per_step = {"euler": 1, "heun": 2, "midpoint": 2}[req.solver]
 
-        nfe_per_step = {"euler": 1, "heun": 2, "midpoint": 2}[req.solver]
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
