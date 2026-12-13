@@ -166,30 +166,69 @@ def _merge_ids(seq: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
     return out
 
 
+CHAT_SPECIAL_TOKENS = ["<|pad|>", "<|user|>", "<|assistant|>", "<|eos|>"]
+
+
 class BPETokenizer(BaseTokenizer):
     """
-    Lossless byte-level Byte Pair Encoding tokenizer (base 256 bytes + learned merges).
+    Lossless byte-level Byte Pair Encoding tokenizer (base 256 bytes + optional special tokens
+    + learned merges).
 
     Uses frequency-weighted unique regex chunks + inverted pair index for sub-second training
     in pure Python, and caches encoded pieces for fast corpus tokenization.
     """
 
-    def __init__(self, merges: list[tuple[int, int]]):
+    def __init__(
+        self,
+        merges: list[tuple[int, int]],
+        special_tokens: list[str] | None = None,
+    ):
+        self.special_tokens: list[str] = list(special_tokens) if special_tokens else []
+        self._merge_offset: int = 256 + len(self.special_tokens)
+        self._special_to_id: dict[str, int] = {
+            tok: 256 + i for i, tok in enumerate(self.special_tokens)
+        }
+        self._special_re = (
+            re.compile("(" + "|".join(re.escape(tok) for tok in self.special_tokens) + ")")
+            if self.special_tokens
+            else None
+        )
         self.merges: list[tuple[int, int]] = [(int(a), int(b)) for a, b in merges]
         self._merge_rank: dict[tuple[int, int], int] = {
             pair: rank for rank, pair in enumerate(self.merges)
         }
         self._id_to_bytes: list[bytes] = [bytes([i]) for i in range(256)]
+        for tok in self.special_tokens:
+            self._id_to_bytes.append(tok.encode("utf-8"))
         for a, b in self.merges:
             self._id_to_bytes.append(self._id_to_bytes[a] + self._id_to_bytes[b])
         self._piece_cache: dict[str, list[int]] = {}
 
+    def special_token_id(self, token: str) -> int | None:
+        return self._special_to_id.get(token)
+
     @classmethod
-    def from_text(cls, text: str, vocab_size: int = 512) -> "BPETokenizer":
-        if vocab_size < 256:
-            raise ValueError(f"BPETokenizer vocab_size must be >= 256, got {vocab_size}")
-        num_merges = vocab_size - 256
-        piece_counts = Counter(_BPE_PATTERN.findall(text))
+    def from_text(
+        cls,
+        text: str,
+        vocab_size: int = 512,
+        special_tokens: list[str] | None = None,
+    ) -> "BPETokenizer":
+        specials = list(special_tokens) if special_tokens else []
+        merge_offset = 256 + len(specials)
+        if vocab_size < merge_offset:
+            raise ValueError(f"BPETokenizer vocab_size must be >= {merge_offset}, got {vocab_size}")
+        num_merges = vocab_size - merge_offset
+        if specials:
+            split_re = re.compile("|".join(re.escape(tok) for tok in specials))
+            segments = split_re.split(text)
+            piece_counts: Counter[str] = Counter()
+            for seg in segments:
+                if seg:
+                    piece_counts.update(_BPE_PATTERN.findall(seg))
+        else:
+            piece_counts = Counter(_BPE_PATTERN.findall(text))
+
         word_seqs: list[list[int]] = [list(piece.encode("utf-8")) for piece in piece_counts]
         word_freqs: list[int] = list(piece_counts.values())
 
@@ -208,14 +247,13 @@ class BPETokenizer(BaseTokenizer):
             best_pair, best_freq = max(pair_counts.items(), key=lambda kv: (kv[1], kv[0]))
             if best_freq < 2:
                 break
-            new_id = 256 + step
+            new_id = merge_offset + step
             merges.append(best_pair)
 
             affected = list(pair_to_words.pop(best_pair, ()))
             for w_idx in affected:
                 old_seq = word_seqs[w_idx]
                 freq = word_freqs[w_idx]
-                # Remove old pair contributions
                 for j in range(len(old_seq) - 1):
                     p = (old_seq[j], old_seq[j + 1])
                     if p in pair_counts:
@@ -225,14 +263,13 @@ class BPETokenizer(BaseTokenizer):
                             pair_to_words.pop(p, None)
                 new_seq = _merge_ids(old_seq, best_pair, new_id)
                 word_seqs[w_idx] = new_seq
-                # Add updated pair contributions
                 for j in range(len(new_seq) - 1):
                     p = (new_seq[j], new_seq[j + 1])
                     pair_counts[p] += freq
                     pair_to_words[p].add(w_idx)
             pair_counts.pop(best_pair, None)
 
-        return cls(merges)
+        return cls(merges, special_tokens=specials)
 
     @property
     def vocab_size(self) -> int:
@@ -244,6 +281,7 @@ class BPETokenizer(BaseTokenizer):
             return cached
         seq = list(piece.encode("utf-8"))
         rank_map = self._merge_rank
+        offset = self._merge_offset
         while len(seq) >= 2:
             best_rank: int | None = None
             best_pair: tuple[int, int] | None = None
@@ -255,29 +293,51 @@ class BPETokenizer(BaseTokenizer):
                     best_pair = p
             if best_pair is None or best_rank is None:
                 break
-            seq = _merge_ids(seq, best_pair, 256 + best_rank)
+            seq = _merge_ids(seq, best_pair, offset + best_rank)
         self._piece_cache[piece] = seq
         return seq
 
     def encode(self, text: str) -> np.ndarray:
         ids: list[int] = []
-        for piece in _BPE_PATTERN.findall(text):
-            ids.extend(self._encode_piece(piece))
+        if self._special_re is not None:
+            for part in self._special_re.split(text):
+                if not part:
+                    continue
+                spec_id = self._special_to_id.get(part)
+                if spec_id is not None:
+                    ids.append(spec_id)
+                else:
+                    for piece in _BPE_PATTERN.findall(part):
+                        ids.extend(self._encode_piece(piece))
+        else:
+            for piece in _BPE_PATTERN.findall(text):
+                ids.extend(self._encode_piece(piece))
         return np.array(ids, dtype=np.int32)
 
-    def decode(self, ids: np.ndarray | list[int]) -> str:
-        return b"".join(self._id_to_bytes[int(i)] for i in ids).decode("utf-8", errors="replace")
+    def decode(self, ids: np.ndarray | list[int], *, skip_special_tokens: bool = False) -> str:
+        if skip_special_tokens and self.special_tokens:
+            skip_ids = set(self._special_to_id.values())
+            raw = b"".join(self._id_to_bytes[int(i)] for i in ids if int(i) not in skip_ids)
+        else:
+            raw = b"".join(self._id_to_bytes[int(i)] for i in ids)
+        return raw.decode("utf-8", errors="replace")
 
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        payload: dict[str, object] = {"type": "bpe", "merges": [[a, b] for a, b in self.merges]}
+        if self.special_tokens:
+            payload["special_tokens"] = self.special_tokens
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"type": "bpe", "merges": [[a, b] for a, b in self.merges]}, f)
+            json.dump(payload, f)
 
     @classmethod
     def load(cls, path: str) -> "BPETokenizer":
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return cls([(int(a), int(b)) for a, b in data["merges"]])
+        return cls(
+            [(int(a), int(b)) for a, b in data["merges"]],
+            special_tokens=data.get("special_tokens"),
+        )
 
 
 def load_tokenizer(path: str) -> BaseTokenizer:
@@ -285,7 +345,10 @@ def load_tokenizer(path: str) -> BaseTokenizer:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     if data.get("type") == "bpe":
-        return BPETokenizer([(int(a), int(b)) for a, b in data["merges"]])
+        return BPETokenizer(
+            [(int(a), int(b)) for a, b in data["merges"]],
+            special_tokens=data.get("special_tokens"),
+        )
     return CharTokenizer(data["chars"])
 
 
@@ -401,6 +464,200 @@ class TextLoader:
             yield seqs[batch_idx], None
 
 
+def parse_chat_pairs(text: str, *, is_jsonl: bool = False) -> list[tuple[str, str]]:
+    """
+    Parse instruction/chat pairs from TinyStories-Instruct text or JSONL ({prompt, response}).
+
+    Each TinyStories-Instruct record delimited by <|endoftext|> contains Summary/Words/Features
+    followed by 'Story:'. Extracts concise natural user prompts paired with clean stories.
+    """
+    pairs: list[tuple[str, str]] = []
+    if is_jsonl:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            p, r = str(obj.get("prompt", "")).strip(), str(obj.get("response", "")).strip()
+            if p and r:
+                pairs.append((p, r))
+        return pairs
+
+    for raw in text.split("<|endoftext|>"):
+        if "Story:" not in raw:
+            continue
+        header, story = raw.split("Story:", 1)
+        story = story.strip()
+        if not story:
+            continue
+        summary, words = "", ""
+        for line in header.splitlines():
+            s = line.strip()
+            if s.startswith("Summary:"):
+                summary = s[len("Summary:") :].strip()
+            elif s.startswith("Words:"):
+                words = s[len("Words:") :].strip()
+        if summary and words:
+            prompt = f"Write a story using {words}: {summary}"
+        elif summary:
+            prompt = f"Write a story: {summary}"
+        elif words:
+            prompt = f"Write a story using the words: {words}"
+        else:
+            continue
+        pairs.append((prompt, story))
+    return pairs
+
+
+class ChatInstructLoader:
+    """
+    Prompt-conditioned chat/instruct dataloader yielding (tokens, prompt_mask) batches.
+
+    Packs each example as:
+        <|user|>{prompt}<|assistant|>{response}<|eos|><|pad|>...
+    with prompt_mask=1.0 on the prompt prefix (up to and including <|assistant|>) and 0.0 on
+    the response + <|eos|> + <|pad|> tokens so flow objectives condition cleanly on the prompt.
+    """
+
+    def __init__(
+        self,
+        path: str = "dataset/tinystories_instruct/input.txt",
+        seq_len: int = 128,
+        batch_size: int = 64,
+        shuffle: bool = True,
+        train: bool = True,
+        val_split: float = 0.05,
+        tokenizer: BPETokenizer | None = None,
+        vocab_size: int = 2048,
+        cache: bool = True,
+    ):
+        if seq_len < 16:
+            raise ValueError(f"seq_len must be >= 16 for ChatInstructLoader, got {seq_len}")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+        self.tokenizer, all_tokens, all_masks = self._load_or_build(
+            path,
+            seq_len=seq_len,
+            vocab_size=vocab_size,
+            val_split=val_split,
+            tokenizer=tokenizer,
+            cache=cache,
+        )
+        split = int(len(all_tokens) * (1.0 - val_split))
+        self.tokens = all_tokens[:split] if train else all_tokens[split:]
+        self.masks = all_masks[:split] if train else all_masks[split:]
+        self.seq_len = seq_len
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        if len(self.tokens) < batch_size:
+            raise ValueError(
+                f"Not enough chat examples ({len(self.tokens)}) for batch_size={batch_size}"
+            )
+
+    @staticmethod
+    def _pack_examples(
+        pairs: list[tuple[str, str]],
+        tokenizer: BPETokenizer,
+        seq_len: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pad_id = tokenizer.special_token_id("<|pad|>")
+        user_id = tokenizer.special_token_id("<|user|>")
+        asst_id = tokenizer.special_token_id("<|assistant|>")
+        eos_id = tokenizer.special_token_id("<|eos|>")
+        assert pad_id is not None and user_id is not None
+        assert asst_id is not None and eos_id is not None
+
+        max_prompt = max(8, seq_len // 3)
+        n = len(pairs)
+        tokens = np.full((n, seq_len), pad_id, dtype=np.int32)
+        masks = np.zeros((n, seq_len), dtype=np.float32)
+
+        for i, (prompt, response) in enumerate(pairs):
+            p_ids = tokenizer.encode(prompt)[: max_prompt - 2]
+            prefix = [user_id, *p_ids.tolist(), asst_id]
+            p_len = len(prefix)
+            rem = seq_len - p_len
+            r_ids = tokenizer.encode(response)
+            if len(r_ids) < rem:
+                body = [*r_ids.tolist(), eos_id]
+            else:
+                body = r_ids[:rem].tolist()
+            seq = prefix + body
+            tokens[i, : len(seq)] = seq
+            masks[i, :p_len] = 1.0
+        return tokens, masks
+
+    @classmethod
+    def _load_or_build(
+        cls,
+        path: str,
+        *,
+        seq_len: int,
+        vocab_size: int,
+        val_split: float,
+        tokenizer: BPETokenizer | None,
+        cache: bool,
+    ) -> tuple[BPETokenizer, np.ndarray, np.ndarray]:
+        is_jsonl = path.endswith(".jsonl")
+        if tokenizer is not None:
+            with open(path, encoding="utf-8") as f:
+                pairs = parse_chat_pairs(f.read(), is_jsonl=is_jsonl)
+            toks, msks = cls._pack_examples(pairs, tokenizer, seq_len)
+            return tokenizer, toks, msks
+
+        stem, _ = os.path.splitext(path)
+        vocab_cache = f"{stem}_chat_bpe{vocab_size}_vocab.json"
+        pack_cache = f"{stem}_chat_bpe{vocab_size}_L{seq_len}.npz"
+        src_mtime = os.path.getmtime(path)
+        if (
+            cache
+            and os.path.exists(vocab_cache)
+            and os.path.exists(pack_cache)
+            and os.path.getmtime(vocab_cache) >= src_mtime
+            and os.path.getmtime(pack_cache) >= src_mtime
+        ):
+            data = np.load(pack_cache)
+            return (
+                BPETokenizer.load(vocab_cache),
+                data["tokens"].astype(np.int32),
+                data["masks"].astype(np.float32),
+            )
+
+        with open(path, encoding="utf-8") as f:
+            pairs = parse_chat_pairs(f.read(), is_jsonl=is_jsonl)
+        if not pairs:
+            raise ValueError(f"No valid chat/instruct pairs parsed from {path}")
+
+        split = max(1, int(len(pairs) * (1.0 - val_split)))
+        train_corpus = "\n".join(f"{p}\n{r}" for p, r in pairs[:split])
+        tok = BPETokenizer.from_text(
+            train_corpus,
+            vocab_size=vocab_size,
+            special_tokens=CHAT_SPECIAL_TOKENS,
+        )
+        toks, msks = cls._pack_examples(pairs, tok, seq_len)
+        if cache:
+            tok.save(vocab_cache)
+            np.savez(pack_cache, tokens=toks, masks=msks)
+        return tok, toks, msks
+
+    @property
+    def vocab_size(self) -> int:
+        return self.tokenizer.vocab_size
+
+    def __len__(self) -> int:
+        return len(self.tokens) // self.batch_size
+
+    def __iter__(self) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        indices = (
+            np.random.permutation(len(self.tokens)) if self.shuffle else np.arange(len(self.tokens))
+        )
+        for start in range(0, len(self) * self.batch_size, self.batch_size):
+            idx = indices[start : start + self.batch_size]
+            yield self.tokens[idx], self.masks[idx]
+
+
 class TextDiT(BaseNeuralNetwork):
     """
     Bidirectional Diffusion / Flow Transformer for continuous one-hot language modeling.
@@ -502,6 +759,8 @@ class SimplexFlowObjective(FlowMapObjective):
     Interpolates x_t = (1 - t) * x_0 + t * one_hot(x) and minimizes token cross-entropy.
     """
 
+    accepts_cond = True
+
     def __init__(self, vocab_size: int):
         super().__init__(bootstrap_fraction=1.0, cfg_scale=1.0)
         self.vocab_size = vocab_size
@@ -524,7 +783,15 @@ class SimplexFlowObjective(FlowMapObjective):
     ) -> T:
         x_1 = x.one_hot(self.vocab_size).cast("float32")
         x_t, _ = path.sample(x_1=x_1, t=t, x_0=x_0)
+        if cond is not None:
+            mask_bc = (cond > 0.5).reshape(*cond.shape, 1)
+            x_t = mask_bc.where(x_1, x_t)
         logits = model(x_t, t, d=d) if getattr(model, "two_time", False) else model(x_t, t)  # pyright: ignore
+        if cond is not None:
+            log_q = logits.log_softmax(axis=-1)
+            tok_loss = -(x_1 * log_q).sum(axis=-1)
+            resp_mask = (1.0 - cond.cast("float32")).clip(0.0, 1.0)
+            return (tok_loss * resp_mask).sum() / resp_mask.sum().maximum(1.0)
         return logits.reshape(-1, self.vocab_size).sparse_categorical_crossentropy(x.reshape(-1))
 
 
@@ -543,6 +810,8 @@ class SimplexFlowMapObjective(FlowMapObjective):
     When a frozen teacher FLM is provided, it anchors d = 0 and base-level half-steps (optionally
     with baked teacher_temperature < 1.0) so few-step distillation avoids online self-bootstrap drift.
     """
+
+    accepts_cond = True
 
     def __init__(
         self,
@@ -625,6 +894,10 @@ class SimplexFlowMapObjective(FlowMapObjective):
 
         x_1 = x.one_hot(self.vocab_size).cast("float32")
         x_t, _ = path.sample(x_1=x_1, t=t, x_0=x_0)
+        mask_bc: T | None = None
+        if cond is not None:
+            mask_bc = (cond > 0.5).reshape(*cond.shape, 1)
+            x_t = mask_bc.where(x_1, x_t)
 
         x_b = x_t[b_fm:]
         s_b = t[b_fm:]
@@ -642,6 +915,8 @@ class SimplexFlowMapObjective(FlowMapObjective):
             p1 = self._eval_target_probs(model, x_b, s_b, d_q1, is_base_b)
             ratio1 = (d_h1_b / (1.0 - s_b).maximum(1e-5)).reshape(-1, 1, 1)
             x_m = (1.0 - ratio1) * x_b + ratio1 * p1
+            if mask_bc is not None:
+                x_m = mask_bc[b_fm:].where(x_1[b_fm:], x_m)
             p2 = self._eval_target_probs(model, x_m, m_b, d_q2, is_base_b)
             alpha = (
                 (((1.0 - t_end_b) * d_h1_b) / ((1.0 - m_b) * d_full_b).maximum(1e-6))
@@ -667,7 +942,11 @@ class SimplexFlowMapObjective(FlowMapObjective):
 
         logits = model(x_t, t, d=d_full)  # pyright: ignore
         log_q = logits.log_softmax(axis=-1)
-        return (p_target * ((p_target + 1e-8).log() - log_q)).sum(axis=-1).mean()
+        kl_per_tok = (p_target * ((p_target + 1e-8).log() - log_q)).sum(axis=-1)
+        if cond is not None:
+            resp_mask = (1.0 - cond.cast("float32")).clip(0.0, 1.0)
+            return (kl_per_tok * resp_mask).sum() / resp_mask.sum().maximum(1.0)
+        return kl_per_tok.mean()
 
 
 class SimplexVelocity(BaseNeuralNetwork):

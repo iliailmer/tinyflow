@@ -283,11 +283,14 @@ class Trainer:
             x_0 = self.sample_prior(tuple(int(dim) for dim in x.shape)).realize()
             if self.ot_pairing:
                 x_0 = ot_pair(x_0, x)
-            cond = (
-                self._train_labels(cond_batch)
-                if self.num_classes and cond_batch is not None
-                else None
-            )
+            if cond_batch is None:
+                cond = None
+            elif self.num_classes:
+                cond = self._train_labels(cond_batch)
+            elif self.objective is not None and getattr(self.objective, "accepts_cond", False):
+                cond = T(cond_batch).realize()
+            else:
+                cond = None
 
             loss_value = self.step(x, t, x_0, cond, d).item()
             mean_loss += loss_value

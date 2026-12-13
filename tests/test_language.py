@@ -3,9 +3,12 @@ from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
+from tinyflow.engine import FlowTextEngine
 from tinyflow.language import (
+    CHAT_SPECIAL_TOKENS,
     BPETokenizer,
     CharTokenizer,
+    ChatInstructLoader,
     DERTimeSampler,
     SimplexFlowMapObjective,
     SimplexFlowObjective,
@@ -295,3 +298,96 @@ def test_fmlm_simplex_convex_semigroup_and_few_step_distillation(tmp_path):
     for nfe in (1, 2, 4):
         texts, _ = sample_text_flow_map(student, tok, num_samples=4, num_steps=nfe, temperature=1.0)
         assert all(text == phrase for text in texts)
+
+
+def test_chat_prompt_conditioning_and_jit_engine(tmp_path):
+    # 1. Special chat tokens encode atomically and roundtrip cleanly
+    corpus = (
+        "Summary: A dog barks loudly.\nStory:\nThe dog says bark bark.\n<|endoftext|>\n"
+        "Summary: A cat meows softly.\nStory:\nThe cat says meow meow.\n<|endoftext|>\n"
+    ) * 20
+    data_file = tmp_path / "instruct.txt"
+    data_file.write_text(corpus, encoding="utf-8")
+
+    loader = ChatInstructLoader(
+        str(data_file), seq_len=32, batch_size=8, vocab_size=280, val_split=0.1, cache=True
+    )
+    tok = loader.tokenizer
+    assert tok.special_token_id("<|user|>") is not None
+    assert tok.special_token_id("<|assistant|>") is not None
+    assert tok.special_token_id("<|eos|>") is not None
+    encoded = tok.encode("<|user|>dog<|assistant|>bark<|eos|>")
+    assert int(encoded[0]) == tok.special_token_id("<|user|>")
+    assert int(encoded[-1]) == tok.special_token_id("<|eos|>")
+    assert tok.decode(encoded, skip_special_tokens=True) == "dogbark"
+
+    bx, bmask = next(iter(loader))
+    assert bx.shape == (8, 32) and bmask.shape == (8, 32)
+    assert float(bmask[:, 0].min()) == 1.0  # <|user|> is always masked as prompt
+    assert float(bmask[:, -1].max()) == 0.0  # response/pad tail is unmasked
+
+    # 2. Train tiny prompt-conditioned chat model on 2 distinct Q->A pairs & test @TinyJit engine
+    T.manual_seed(0)
+    np.random.seed(0)
+    qa_tok = BPETokenizer.from_text(
+        "dog bark cat meow", vocab_size=264, special_tokens=CHAT_SPECIAL_TOKENS
+    )
+    pad_id = qa_tok.special_token_id("<|pad|>")
+    user_id = qa_tok.special_token_id("<|user|>")
+    asst_id = qa_tok.special_token_id("<|assistant|>")
+    eos_id = qa_tok.special_token_id("<|eos|>")
+    assert pad_id is not None and user_id is not None and asst_id is not None and eos_id is not None
+
+    def pack_pair(q: str, a: str, seq_len: int = 12):
+        pref = [user_id, *qa_tok.encode(q).tolist(), asst_id]
+        body = [*qa_tok.encode(a).tolist(), eos_id]
+        row = np.full(seq_len, pad_id, dtype=np.int32)
+        mask = np.zeros(seq_len, dtype=np.float32)
+        seq = pref + body
+        row[: len(seq)] = seq
+        mask[: len(pref)] = 1.0
+        return row, mask
+
+    r1, m1 = pack_pair("dog", "bark")
+    r2, m2 = pack_pair("cat", "meow")
+    xs = np.tile(np.stack([r1, r2]), (8, 1))
+    ms = np.tile(np.stack([m1, m2]), (8, 1))
+    qa_loader = [(xs, ms)]
+
+    model = TextDiT(
+        vocab_size=qa_tok.vocab_size,
+        seq_len=12,
+        hidden_dim=32,
+        depth=2,
+        num_heads=2,
+        time_embed_dim=32,
+        two_time=False,
+    )
+    Trainer(
+        model=model,
+        optim=Adam(get_parameters(model), lr=8e-3),
+        path=AffinePath(LinearScheduler()),
+        time_sampler=UniformTimeSampler(),
+        grad_clip=1.0,
+        sample_prior=lambda shape: T.randn(*shape, qa_tok.vocab_size),
+        objective=SimplexFlowObjective(qa_tok.vocab_size),
+    ).train(qa_loader, num_epochs=160)
+
+    # Save checkpoint + vocab and reload via FlowTextEngine.from_checkpoint (auto-detect spec!)
+    ckpt = str(tmp_path / "toy_chat.safetensors")
+    vocab = str(tmp_path / "toy_chat_vocab.json")
+    model.save_weights(ckpt)
+    qa_tok.save(vocab)
+
+    engine = FlowTextEngine.from_checkpoint(ckpt, use_jit=True)
+    assert engine.is_chat_model and engine.clean_prompt and not engine.two_time
+
+    # Compiled @TinyJit engine must answer BOTH prompts accurately and support streaming + reuse
+    ans_dog = "".join(
+        b.text for b in engine.generate_stream("dog", num_steps=16, temperature=0.4, seed=1)
+    )
+    ans_cat = "".join(
+        b.text for b in engine.generate_stream("cat", num_steps=16, temperature=0.4, seed=2)
+    )
+    assert ans_dog == "bark"
+    assert ans_cat == "meow"
