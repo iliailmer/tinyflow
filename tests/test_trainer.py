@@ -174,8 +174,9 @@ def test_checkpoint_during_training_saves_both_weights_and_changes_nothing(tmp_p
     assert not np.allclose(ema, raw)
 
 
-def test_resume_from_state_gives_the_same_run(tmp_path):
-    """Training 2 epochs, saving state, and resuming for 2 more matches 4 epochs in one run."""
+@pytest.mark.parametrize("accum", [1, 2])
+def test_resume_from_state_gives_the_same_run(tmp_path, accum):
+    """Training 1 epoch, saving state (including mid-accumulation grads), and resuming matches."""
     state = str(tmp_path / "state.safetensors")
 
     def setup(seed: int) -> tuple[Trainer, BaseDataloader]:
@@ -183,7 +184,9 @@ def test_resume_from_state_gives_the_same_run(tmp_path):
         np.random.seed(seed)
         images = np.random.RandomState(0).rand(12, 1, 2, 2).astype(np.float32)
         loader = BaseDataloader(images, np.zeros(12), batch_size=4, hflip=True)
-        trainer = make_trainer(lr_scheduler_gamma=0.9, ema_decay=0.9)
+        trainer = make_trainer(
+            lr_scheduler_gamma=0.9, ema_decay=0.9, gradient_accumulation_steps=accum
+        )
         trainer.model.linear.weight.assign(
             T(np.random.RandomState(1).rand(4, 5).astype(np.float32))
         )
@@ -195,14 +198,14 @@ def test_resume_from_state_gives_the_same_run(tmp_path):
             return raw, trainer.model.linear.weight.numpy().copy()
 
     full, full_loader = setup(0)
-    full.train(full_loader, num_epochs=4)
+    full.train(full_loader, num_epochs=3)
 
     first, first_loader = setup(0)
-    first.train(first_loader, num_epochs=2)
-    first.save_state(state, epochs_done=2)
+    first.train(first_loader, num_epochs=1)
+    first.save_state(state, epochs_done=1)
 
     resumed, resumed_loader = setup(123)
-    resumed.train(resumed_loader, num_epochs=4, start_epoch=resumed.load_state(state))
+    resumed.train(resumed_loader, num_epochs=3, start_epoch=resumed.load_state(state))
 
     for a, b in zip(result(full), result(resumed), strict=True):
         assert np.allclose(a, b, atol=1e-6)

@@ -46,7 +46,9 @@ class GenerationResult:
         return self.num_new_tokens / max(self.elapsed_ms / 1000.0, 1e-6)
 
 
-def infer_text_dit_spec(weights: dict[str, T]) -> dict[str, int | bool]:
+def infer_text_dit_spec(
+    weights: dict[str, T], *, num_heads: int | None = None
+) -> dict[str, int | bool]:
     """Infer TextDiT architecture dimensions directly from a safetensors state dict."""
     hidden_dim, vocab_size = (int(d) for d in weights["in_proj.weight"].shape)
     seq_len = int(weights["pos_embed"].shape[1])
@@ -61,17 +63,27 @@ def infer_text_dit_spec(weights: dict[str, T]) -> dict[str, int | bool]:
     if "blocks.0.q_norm.weight" in weights:
         head_dim = int(weights["blocks.0.q_norm.weight"].shape[0])
         qk_norm = True
+        inferred_heads = hidden_dim // head_dim
+        if num_heads is not None and num_heads != inferred_heads:
+            raise ValueError(
+                f"Provided num_heads={num_heads} disagrees with q_norm head_dim={head_dim} "
+                f"(expected {inferred_heads})"
+            )
+        resolved_heads = inferred_heads
     else:
-        head_dim = 64
         qk_norm = False
-    num_heads = hidden_dim // head_dim
+        if num_heads is None:
+            raise ValueError(
+                "Cannot infer num_heads from checkpoint when qk_norm=False; pass num_heads=..."
+            )
+        resolved_heads = num_heads
     two_time = "step_mlp.0.weight" in weights
     return {
         "vocab_size": vocab_size,
         "seq_len": seq_len,
         "hidden_dim": hidden_dim,
         "depth": depth,
-        "num_heads": num_heads,
+        "num_heads": resolved_heads,
         "mlp_dim": mlp_dim,
         "time_embed_dim": time_embed_dim,
         "qk_norm": qk_norm,
@@ -140,6 +152,7 @@ class FlowTextEngine:
         model_path: str,
         vocab_path: str | None = None,
         *,
+        num_heads: int | None = None,
         clean_prompt: bool | None = None,
         use_jit: bool = True,
     ) -> FlowTextEngine:
@@ -149,7 +162,7 @@ class FlowTextEngine:
         resolved_vocab = _resolve_vocab_path(model_path, vocab_path)
         tokenizer = load_tokenizer(resolved_vocab)
         weights = safe_load(model_path)
-        spec = infer_text_dit_spec(weights)
+        spec = infer_text_dit_spec(weights, num_heads=num_heads)
         model = TextDiT(
             vocab_size=int(spec["vocab_size"]),
             seq_len=int(spec["seq_len"]),
@@ -348,7 +361,9 @@ class FlowTextEngine:
         if len(context_ids) > max_prefix:
             context_ids = context_ids[-max_prefix:]
 
-        target_tokens = max_new_tokens or (self.seq_len - len(context_ids))
+        target_tokens = (
+            self.seq_len - len(context_ids) if max_new_tokens is None else max(0, max_new_tokens)
+        )
         generated = 0
         block_idx = 0
 
@@ -372,7 +387,7 @@ class FlowTextEngine:
                     num_new_tokens=len(trimmed_ids),
                     nfe=res.nfe,
                     elapsed_ms=res.elapsed_ms,
-                    hit_eos=res.hit_eos or hit_eos,
+                    hit_eos=hit_eos,
                 )
             yield res
             generated += res.num_new_tokens

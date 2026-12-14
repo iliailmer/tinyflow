@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
@@ -391,3 +392,28 @@ def test_chat_prompt_conditioning_and_jit_engine(tmp_path):
     )
     assert ans_dog == "bark"
     assert ans_cat == "meow"
+
+    # Edge cases: max_new_tokens=0 yields nothing; truncating before EOS reports hit_eos=False
+    assert list(engine.generate_stream("dog", max_new_tokens=0, num_steps=4, seed=1)) == []
+    trunc = list(
+        engine.generate_stream("dog", max_new_tokens=2, num_steps=16, temperature=0.4, seed=1)
+    )
+    assert len(trunc) == 1 and trunc[0].text == "ba" and not trunc[0].hit_eos
+
+    # Checkpoint without qk_norm requires explicit num_heads instead of guessing head_dim=64
+    no_qknorm = TextDiT(
+        vocab_size=qa_tok.vocab_size,
+        seq_len=12,
+        hidden_dim=128,
+        depth=1,
+        num_heads=4,
+        time_embed_dim=16,
+        qk_norm=False,
+    )
+    ckpt_no_qk = str(tmp_path / "no_qknorm.safetensors")
+    no_qknorm.save_weights(ckpt_no_qk)
+    qa_tok.save(str(tmp_path / "no_qknorm_vocab.json"))
+    with pytest.raises(ValueError, match="num_heads"):
+        FlowTextEngine.from_checkpoint(ckpt_no_qk, use_jit=False)
+    loaded_no_qk = FlowTextEngine.from_checkpoint(ckpt_no_qk, num_heads=4, use_jit=False)
+    assert loaded_no_qk.model.num_heads == 4

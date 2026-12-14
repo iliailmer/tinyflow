@@ -143,7 +143,7 @@ def score(args):
         "mode": MODE,
         "sample_args": meta,
     }
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w") as f:
         json.dump(result, f, indent=2)
     print(json.dumps({k: result[k] for k in ["fid", "kid_x1000", "n"]}))

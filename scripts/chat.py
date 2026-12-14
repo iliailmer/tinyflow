@@ -135,6 +135,12 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=None, help="Path to TextDiT .safetensors")
     parser.add_argument("--vocab", type=str, default=None, help="Optional *_vocab.json path")
     parser.add_argument(
+        "--num-heads",
+        type=int,
+        default=None,
+        help="Attention heads (required only for checkpoints with qk_norm=false)",
+    )
+    parser.add_argument(
         "--nfe", type=int, default=None, help="Denoising steps (default: 4 FMLM / 50 FLM)"
     )
     parser.add_argument("--temp", type=float, default=None, help="Sampling temperature")
@@ -153,7 +159,9 @@ def main() -> None:
 
     model_path = args.model or _pick_default_model()
     print(f"Loading {model_path} (BEAM={os.environ.get('BEAM')})...")
-    engine = FlowTextEngine.from_checkpoint(model_path, args.vocab, use_jit=not args.no_jit)
+    engine = FlowTextEngine.from_checkpoint(
+        model_path, args.vocab, num_heads=args.num_heads, use_jit=not args.no_jit
+    )
 
     num_steps = args.nfe if args.nfe is not None else (4 if engine.two_time else 50)
     temperature = args.temp if args.temp is not None else (0.8 if engine.two_time else 0.55)
