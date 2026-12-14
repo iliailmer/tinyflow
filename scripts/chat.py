@@ -16,7 +16,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import re
+import shutil
 import sys
 
 # Enforce BEAM=0 before importing tinygrad (AGENTS.md: sampling & numerical safety)
@@ -25,6 +28,8 @@ os.environ.setdefault("BEAM", "0")
 from loguru import logger
 
 from tinyflow.engine import FlowTextEngine
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 DEFAULT_CHECKPOINTS = [
     "weights/chat_fmlm_tinystories_instruct_text_dit_s.safetensors",
@@ -41,6 +46,17 @@ def _pick_default_model() -> str:
     raise FileNotFoundError(
         "No trained TextDiT checkpoint found in weights/. Pass --model path/to/model.safetensors"
     )
+
+
+def _visual_rows(text: str) -> int:
+    """Count exact terminal rows occupied by text, accounting for soft line wrapping."""
+    cols = max(20, shutil.get_terminal_size(fallback=(80, 24)).columns)
+    plain = _ANSI_RE.sub("", text)
+    # Trailing newline moves to the next line without adding a wrapped row after it
+    lines = plain.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    return sum(max(1, math.ceil(len(line) / cols)) for line in lines)
 
 
 def _clear_lines(num_lines: int) -> None:
@@ -76,7 +92,7 @@ def _run_prompt(
         display = f"{committed}\x1b[36m{preview}\x1b[0m\n{bar}\n"
         sys.stdout.write(display)
         sys.stdout.flush()
-        prev_lines = display.count("\n")
+        prev_lines = _visual_rows(display)
 
     for block in engine.generate_stream(
         prompt,
