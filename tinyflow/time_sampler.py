@@ -51,3 +51,23 @@ class CosSampler(BaseTimeSampler):
         u = Tensor.rand(*shape)
         t = 1 - 1 / ((math.pi / 2 * u).tan() + 1)
         return t
+
+
+class PowerLawTimeSampler(BaseTimeSampler):
+    """
+    Power-law time prior p_alpha(t) = (1 + alpha) * t^alpha on [0, 1] (Wildberger et al., 2023).
+
+    Sampled via inverse CDF t = u^(1 / (1 + alpha)) with u ~ Uniform(0, 1).
+    alpha = 0 reduces to Uniform(0, 1); alpha > 0 concentrates capacity near t = 1.
+    """
+
+    def __init__(self, alpha: float = 1.0):
+        if alpha <= -1.0:
+            raise ValueError(f"alpha must be > -1, got {alpha}")
+        self.alpha = float(alpha)
+
+    def sample(self, *shape) -> Tensor:
+        u = Tensor.rand(*shape)
+        if self.alpha == 0.0:
+            return u
+        return u ** (1.0 / (1.0 + self.alpha))
