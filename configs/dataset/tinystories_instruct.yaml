@@ -1,0 +1,12 @@
+# @package _global_
+
+dataset:
+  name: "tinystories_instruct"
+  type: "chat"
+  path: "dataset/tinystories_instruct/input.txt"
+  seq_len: 128
+  batch_size: 48
+  shuffle: true
+  train: true
+  val_split: 0.05
+  vocab_size: 2048

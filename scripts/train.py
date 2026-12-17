@@ -49,7 +49,9 @@ from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.dataloader import CIFAR10Loader, FashionMNISTLoader, MNISTLoader, MoonsLoader
+from tinyflow.engine import FlowTextEngine
 from tinyflow.language import (
+    ChatInstructLoader,
     SimplexFlowMapObjective,
     SimplexFlowObjective,
     TextDiT,
@@ -99,6 +101,16 @@ def create_dataloader(cfg: DictConfig):
             tokenizer_type=cfg.dataset.get("tokenizer", "char"),
             vocab_size=int(cfg.dataset.get("vocab_size", 512)),
         )
+    if dataset_type == "chat":
+        return ChatInstructLoader(
+            path=cfg.dataset.get("path", "dataset/tinystories_instruct/input.txt"),
+            seq_len=cfg.dataset.get("seq_len", 128),
+            batch_size=cfg.dataset.get("batch_size", 48),
+            shuffle=cfg.dataset.get("shuffle", True),
+            train=cfg.dataset.get("train", True),
+            val_split=cfg.dataset.get("val_split", 0.05),
+            vocab_size=int(cfg.dataset.get("vocab_size", 2048)),
+        )
 
     batch_size = cfg.dataset.get("batch_size", 32)
     flatten = cfg.dataset.get("flatten", False)
@@ -141,7 +153,7 @@ def create_trainer(
 ) -> Trainer:
     """Create Trainer from config."""
     sample_prior = None
-    if isinstance(dataloader, TextLoader):
+    if isinstance(dataloader, (TextLoader, ChatInstructLoader)):
         vocab_size = dataloader.vocab_size
         if cfg.training.get("flow_map") in ("fmlm", "shortcut"):
             if not getattr(model, "two_time", False):
@@ -232,13 +244,39 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model, *, dataloader=No
     """Generate post-training samples, save to output_dir, and log to MLflow."""
     output_dir = cfg.get("output_dir", "outputs")
     num_steps = round(1 / cfg.training.step_size)
-    if dataset_type == "text":
-        assert isinstance(model, TextDiT) and isinstance(dataloader, TextLoader)
+    if dataset_type in ("text", "chat"):
+        assert isinstance(model, TextDiT) and isinstance(
+            dataloader, (TextLoader, ChatInstructLoader)
+        )
         n = cfg.training.get("n_samples", 4)
         temperature = float(cfg.training.get("temperature", 0.85))
         time_schedule = str(cfg.training.get("time_schedule", "der"))
         os.makedirs(output_dir, exist_ok=True)
         out_path = os.path.join(output_dir, "samples.txt")
+        if dataset_type == "chat":
+            engine = FlowTextEngine(model, dataloader.tokenizer, use_jit=False)
+            prompts = [
+                "Write a story: A brave little frog finds a shiny key in the forest.",
+                "Write a story: Lily and her dog Max build a tall snow castle in the park.",
+                "Write a story using happy, star, boat: Tom sails a paper boat on a pond at night.",
+            ]
+            steps_list = (1, 2, 4, 8) if getattr(model, "two_time", False) else (num_steps,)
+            with open(out_path, "w", encoding="utf-8") as f:
+                for steps in steps_list:
+                    f.write(f"=== Chat {steps}-NFE | temperature={temperature} ===\n")
+                    for p in prompts:
+                        p_ids = engine.format_prompt(p)
+                        res = engine.generate_block(
+                            prefix_ids=p_ids,
+                            num_steps=steps,
+                            temperature=temperature,
+                            time_schedule=time_schedule,
+                        )
+                        f.write(f"\nUser: {p}\nAssistant: {res.text}\n")
+                    f.write("\n")
+            logger.info(f"Saved chat samples to {out_path}")
+            mlflow.log_artifact(out_path, "generated_text")
+            return
         if getattr(model, "two_time", False) and cfg.training.get("flow_map") in (
             "fmlm",
             "shortcut",
@@ -316,7 +354,7 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model, *, dataloader=No
 def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
     """Unified training flow for 2D moons, image, and text datasets."""
     dataloader = create_dataloader(cfg)
-    if isinstance(dataloader, TextLoader):
+    if isinstance(dataloader, (TextLoader, ChatInstructLoader)):
         model = create_model(cfg, vocab_size=dataloader.vocab_size, seq_len=dataloader.seq_len)
     else:
         model = create_model(cfg)
@@ -332,7 +370,9 @@ def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
     total_steps = num_epochs * len(dataloader) // accumulation
     lr_scheduler = create_lr_scheduler(cfg, optim, total_steps)
 
-    vocab_size = dataloader.vocab_size if isinstance(dataloader, TextLoader) else None
+    vocab_size = (
+        dataloader.vocab_size if isinstance(dataloader, (TextLoader, ChatInstructLoader)) else None
+    )
     time_sampler = create_time_sampler(cfg, vocab_size=vocab_size)
     trainer = create_trainer(
         cfg, model, time_sampler, optim, path, lr_scheduler, dataloader=dataloader
@@ -364,7 +404,7 @@ def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
 
     if cfg.training.get("save_model", True):
         trainer.save_weights(model_name)
-        if isinstance(dataloader, TextLoader):
+        if isinstance(dataloader, (TextLoader, ChatInstructLoader)):
             vocab_path = _with_suffix(model_name, "_vocab").replace(".safetensors", ".json")
             dataloader.tokenizer.save(vocab_path)
     if num_epochs > start_epoch and (

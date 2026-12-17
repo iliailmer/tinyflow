@@ -42,6 +42,7 @@ TEXT_SHAPES = {
     "tiny_shakespeare": (128, 65),
     "tiny_shakespeare_bpe": (64, 512),
     "tinystories": (64, 1024),
+    "tinystories_instruct": (128, 2048),
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 KERNEL_LINE = re.compile(

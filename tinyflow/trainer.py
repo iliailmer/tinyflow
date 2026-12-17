@@ -123,6 +123,10 @@ class Trainer:
         optim = get_state_dict(self.optim)
         tensors |= {f"optim.{k}": v for k, v in optim.items() if not k.startswith("params.")}
         tensors |= {f"ema.{i}": e for i, e in enumerate(self._ema)}
+        if self.accumulation_step > 0:
+            for i, p in enumerate(self.optim.params):
+                if p.grad is not None:
+                    tensors[f"grad.{i}"] = p.grad.contiguous()
         for device, seed in T._device_seeds.items():
             tensors[f"rng_seed.{device}"] = seed
             tensors[f"rng_counter.{device}"] = T._device_rng_counters[device]
@@ -168,6 +172,12 @@ class Trainer:
         self.global_step = meta["global_step"]
         self._ema_steps = meta["ema_steps"]
         self.accumulation_step = meta["accumulation_step"]
+        saved_grads = part("grad.")
+        for i, p in enumerate(self.optim.params):
+            if str(i) in saved_grads:
+                p.grad = saved_grads[str(i)].to(p.device).contiguous().realize()
+            else:
+                p.grad = None
         if self.lr_scheduler is not None:
             self.lr_scheduler.step(self.global_step)
         self.optim.lr.realize()
@@ -283,11 +293,14 @@ class Trainer:
             x_0 = self.sample_prior(tuple(int(dim) for dim in x.shape)).realize()
             if self.ot_pairing:
                 x_0 = ot_pair(x_0, x)
-            cond = (
-                self._train_labels(cond_batch)
-                if self.num_classes and cond_batch is not None
-                else None
-            )
+            if cond_batch is None:
+                cond = None
+            elif self.num_classes:
+                cond = self._train_labels(cond_batch)
+            elif self.objective is not None and getattr(self.objective, "accepts_cond", False):
+                cond = T(cond_batch).realize()
+            else:
+                cond = None
 
             loss_value = self.step(x, t, x_0, cond, d).item()
             mean_loss += loss_value

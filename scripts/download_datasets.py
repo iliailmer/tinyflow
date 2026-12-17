@@ -36,6 +36,9 @@ TINY_SHAKESPEARE_URL = (
 # TinyStories V2 GPT-4 split (~22 MB clean simple English stories)
 TINYSTORIES_URL = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt"
 
+# TinyStories-Instruct valid split (~27 MB prompt -> story pairs)
+TINYSTORIES_INSTRUCT_URL = "https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct/resolve/main/TinyStories-Instruct-valid.txt"
+
 
 def download_file(url: str, dest: Path, desc: str = "") -> None:
     """Download a file with progress indicator."""
@@ -153,6 +156,24 @@ def download_tinystories() -> None:
     print(f"\nTinyStories downloaded to: {dest_file} ({dest_file.stat().st_size:,} bytes)")
 
 
+def download_tinystories_instruct() -> None:
+    """Download TinyStories-Instruct prompt->story dataset (~27 MB)."""
+    dest_dir = DATASETS_DIR / "tinystories_instruct"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = dest_dir / "input.txt"
+
+    print("=" * 50)
+    print("Downloading TinyStories-Instruct dataset...")
+    print("=" * 50)
+
+    if dest_file.exists():
+        print(f"  {dest_file} already exists, skipping.")
+        return
+
+    download_file(TINYSTORIES_INSTRUCT_URL, dest_file, "tinystories_instruct/input.txt")
+    print(f"\nTinyStories-Instruct downloaded to: {dest_file} ({dest_file.stat().st_size:,} bytes)")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Download datasets for tinyflow training.",
@@ -168,7 +189,13 @@ Examples:
     parser.add_argument(
         "--dataset",
         type=str,
-        choices=["fashion_mnist", "cifar10", "tiny_shakespeare", "tinystories"],
+        choices=[
+            "fashion_mnist",
+            "cifar10",
+            "tiny_shakespeare",
+            "tinystories",
+            "tinystories_instruct",
+        ],
         help="Dataset to download",
     )
     parser.add_argument(
@@ -194,6 +221,9 @@ Examples:
 
     if args.all or args.dataset == "tinystories":
         download_tinystories()
+
+    if args.all or args.dataset == "tinystories_instruct":
+        download_tinystories_instruct()
 
     print("\nDone!")
 
