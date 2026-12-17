@@ -26,6 +26,7 @@ from tinyflow.time_sampler import (
     CosSampler,
     LogitNormalSampler,
     ModeHeavyTailSampler,
+    PowerLawTimeSampler,
     UniformTimeSampler,
 )
 
@@ -112,6 +113,8 @@ def create_time_sampler(cfg: DictConfig, *, vocab_size: int | None = None) -> Ba
         return ModeHeavyTailSampler(cfg.time_sampler.scale)
     if sampler_type == "cos":
         return CosSampler()
+    if sampler_type == "power_law":
+        return PowerLawTimeSampler(cfg.time_sampler.alpha)
     if sampler_type == "der":
         v_size = vocab_size or cfg.time_sampler.get("vocab_size")
         if not v_size:

@@ -297,7 +297,9 @@ class Trainer:
                 cond = None
             elif self.num_classes:
                 cond = self._train_labels(cond_batch)
-            elif self.objective is not None and getattr(self.objective, "accepts_cond", False):
+            elif getattr(self.model, "accepts_cond", False) or (
+                self.objective is not None and getattr(self.objective, "accepts_cond", False)
+            ):
                 cond = T(cond_batch).realize()
             else:
                 cond = None

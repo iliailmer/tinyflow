@@ -40,8 +40,8 @@ class AffinePath(Path):
         return Sample(x_t=x_t, dx_t=dx_t)
 
 
-class OptimalTransportPath:
-    def __init__(self, sigma_min: float = 0):
+class OptimalTransportPath(Path):
+    def __init__(self, sigma_min: float = 0.0):
         self.sigma_min = sigma_min
 
     def sample(self, x_1, t, x_0):
