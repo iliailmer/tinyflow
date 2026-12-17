@@ -4,6 +4,7 @@ import numpy as np
 from omegaconf import DictConfig
 from tinygrad.tensor import Tensor as T
 
+from tinyflow.flow_map import FlowMapObjective, MeanFlowObjective, ShortcutObjective
 from tinyflow.nn import DiT, NeuralNetwork, UNet
 from tinyflow.nn_utils.lr_scheduler import (
     CosineAnnealingLR,
@@ -38,6 +39,7 @@ def create_model(cfg: DictConfig):
             in_dim=cfg.model.input_dim,
             time_embed_dim=cfg.model.time_embed_dim,
             out_dim=cfg.model.output_dim,
+            two_time=cfg.model.get("two_time", False),
         )
 
     dataset_type = cfg.dataset.get("type", cfg.dataset.name)
@@ -72,6 +74,7 @@ def create_model(cfg: DictConfig):
             long_skip=cfg.model.get("long_skip", True),
             qk_norm=cfg.model.get("qk_norm", True),
             zero_init=cfg.model.get("zero_init", True),
+            two_time=cfg.model.get("two_time", False),
         )
 
     raise ValueError(f"Unknown model type: {model_type} with dataset type: {dataset_type}")
@@ -199,3 +202,26 @@ def create_solver(cfg: DictConfig, model) -> ODESolver:
 def create_sampler(cfg: DictConfig, model, *, guidance_scale: float = 1.0) -> Sampler:
     """Create high-level Sampler from config."""
     return Sampler(model, get_solver_cls(cfg), guidance_scale=guidance_scale)
+
+
+def create_flow_map_objective(cfg: DictConfig) -> FlowMapObjective | None:
+    """Create Shortcut or MeanFlow objective when training.flow_map is set."""
+    kind = cfg.training.get("flow_map")
+    if not kind:
+        return None
+    bootstrap = float(cfg.training.get("flow_map_bootstrap", 0.25))
+    cfg_scale = float(cfg.training.get("flow_map_cfg_scale", 1.0))
+    if kind == "shortcut":
+        return ShortcutObjective(
+            max_steps=int(cfg.training.get("flow_map_max_steps", 128)),
+            bootstrap_fraction=bootstrap,
+            cfg_scale=cfg_scale,
+        )
+    if kind == "meanflow":
+        return MeanFlowObjective(
+            bootstrap_fraction=bootstrap,
+            jvp_eps=float(cfg.training.get("flow_map_jvp_eps", 1e-3)),
+            adaptive_p=float(cfg.training.get("flow_map_adaptive_p", 1.0)),
+            cfg_scale=cfg_scale,
+        )
+    raise ValueError(f"Unknown flow_map objective: {kind!r} (expected 'shortcut' or 'meanflow')")

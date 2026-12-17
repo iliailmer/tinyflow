@@ -25,6 +25,7 @@ from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
+from tinyflow.flow_map import MeanFlowObjective, ShortcutObjective
 from tinyflow.losses import mse
 from tinyflow.nn import DiT, UNet
 from tinyflow.nn_utils.attention import SelfAttention
@@ -48,6 +49,7 @@ def make_trainer(args):
     m = OmegaConf.merge(m, OmegaConf.from_dotlist(args.set))
     channels, size = IMAGE_SHAPES[args.dataset]
     if m.type == "dit":
+        two_time = m.get("two_time", False) or args.flow_map != "none"
         model = DiT(
             in_channels=channels,
             image_size=size,
@@ -62,6 +64,7 @@ def make_trainer(args):
             long_skip=m.get("long_skip", True),
             qk_norm=m.get("qk_norm", True),
             zero_init=m.get("zero_init", True),
+            two_time=two_time,
         )
     else:
         model = UNet(
@@ -77,6 +80,11 @@ def make_trainer(args):
             adaptive_norm=m.get("adaptive_norm", True),
             zero_init=m.get("zero_init", True),
         )
+    objective = None
+    if args.flow_map == "shortcut":
+        objective = ShortcutObjective(cfg_scale=args.cfg_scale)
+    elif args.flow_map == "meanflow":
+        objective = MeanFlowObjective(cfg_scale=args.cfg_scale)
     trainer = Trainer(
         model=model,
         optim=Adam(get_parameters(model), lr=1e-4),
@@ -84,6 +92,7 @@ def make_trainer(args):
         path=AffinePath(LinearScheduler()),
         time_sampler=UniformTimeSampler(),
         grad_clip=args.grad_clip,
+        objective=objective,
     )
     n_params = sum(p.numel() for p in get_parameters(model))
     return trainer, (args.batch_size, channels, size, size), n_params
@@ -91,14 +100,18 @@ def make_trainer(args):
 
 def inputs(trainer, shape):
     x = T.rand(*shape).realize()
-    t = trainer.time_sampler.sample(shape[0], 1).realize()
+    if trainer.objective is not None:
+        t, d = trainer.objective.sample_times(trainer.time_sampler, shape[0])
+    else:
+        t = trainer.time_sampler.sample(shape[0], 1).realize()
+        d = None
     x_0 = T.randn(*shape).realize()
     y = (
         T(np.arange(shape[0], dtype=np.int32) % trainer.num_classes).realize()
         if trainer.num_classes
         else None
     )
-    return x, t, x_0, y
+    return x, t, x_0, y, d
 
 
 def gpu_pass(trainer: Trainer, shape, *, jit: bool):
@@ -241,6 +254,8 @@ def main():
     parser.add_argument("--top", type=int, default=15)
     parser.add_argument("--layers", action="store_true", help="also time each UNet block")
     parser.add_argument("--grad-clip", type=float, default=None)
+    parser.add_argument("--flow-map", default="none", choices=["none", "shortcut", "meanflow"])
+    parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument(
         "--set", nargs="*", default=[], help="model config overrides, e.g. attention_resolutions=[]"
     )

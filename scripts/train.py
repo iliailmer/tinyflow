@@ -32,6 +32,7 @@ import matplotlib.pyplot as plt
 import mlflow
 from _common import (
     IMAGE_SHAPES,
+    create_flow_map_objective,
     create_lr_scheduler,
     create_model,
     create_sampler,
@@ -116,6 +117,9 @@ def create_dataloader(cfg: DictConfig):
 
 def create_trainer(cfg: DictConfig, model, time_sampler, optim, path, lr_scheduler=None) -> Trainer:
     """Create Trainer from config."""
+    objective = create_flow_map_objective(cfg)
+    if objective is not None and not getattr(model, "two_time", False):
+        raise ValueError("training.flow_map requires a model with model.two_time=true")
     return Trainer(
         model=model,
         optim=optim,
@@ -128,6 +132,7 @@ def create_trainer(cfg: DictConfig, model, time_sampler, optim, path, lr_schedul
         grad_clip=cfg.training.get("grad_clip"),
         ot_pairing=cfg.training.get("ot_pairing", False),
         label_dropout=cfg.training.get("label_dropout", 0.1),
+        objective=objective,
     )
 
 
@@ -198,6 +203,9 @@ def generate_samples(cfg: DictConfig, dataset_type: str, model) -> None:
 def run_training(cfg: DictConfig, dataset_type: str, model_name: str) -> None:
     """Unified training flow for 2D moons and image datasets."""
     model = create_model(cfg)
+    if init_weights := cfg.training.get("init_weights"):
+        logger.info(f"Warm-starting weights from: {init_weights}")
+        model.load_weights(init_weights, strict=False)
     scheduler = create_scheduler(cfg)
     path = AffinePath(scheduler=scheduler)
 

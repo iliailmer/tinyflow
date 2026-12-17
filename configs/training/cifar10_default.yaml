@@ -19,3 +19,10 @@ training:
   guidance_scale: 1.0  # class-conditional models: guidance in the end-of-training samples
   checkpoint_every: null
   resume: null  # path of a <model>_state.safetensors file to continue training from
+  init_weights: null  # optional pretrained weights path to warm-start from (strict=False)
+  flow_map: null  # null | "shortcut" | "meanflow" (requires model.two_time=true)
+  flow_map_bootstrap: 0.25  # fraction of each batch trained on flow-map consistency (d > 0)
+  flow_map_cfg_scale: 1.0  # >1.0 bakes classifier-free guidance into few-step flow maps
+  flow_map_max_steps: 128  # Shortcut binary grid resolution (power of 2)
+  flow_map_jvp_eps: 1e-3  # MeanFlow central finite-difference JVP step
+  flow_map_adaptive_p: 1.0  # MeanFlow adaptive loss weighting exponent (0 = plain MSE)

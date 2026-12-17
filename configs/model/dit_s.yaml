@@ -14,3 +14,4 @@ model:
   long_skip: true  # symmetric U-ViT long skip connections for pixel-space convergence
   qk_norm: true  # RMSNorm on Q and K before 2D RoPE
   zero_init: true  # AdaLN-Zero and zero-init final unpatchify head
+  two_time: false  # add zero-init step-size embedding d = t_end - t_start for flow maps

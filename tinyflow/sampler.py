@@ -42,12 +42,14 @@ class GuidedVelocity(BaseNeuralNetwork):
             self.y_cond = y_cond.clone().realize()
             self.y = self._pair_labels(self.y_cond).clone().realize()
 
-    def __call__(self, x: T, t: T) -> T:
+    def __call__(self, x: T, t: T, d: T | None = None) -> T:
+        kwargs = {} if d is None else {"d": d}
         if self.scale == 1.0:
-            return self.model(x, t, self.y_cond)  # pyright: ignore
+            return self.model(x, t, self.y_cond, **kwargs)  # pyright: ignore
         if self.scale == 0.0:
-            return self.model(x, t)
-        v_y, v_none = self.model(x.cat(x), t.cat(t), self.y).chunk(2)  # pyright: ignore
+            return self.model(x, t, **kwargs)  # pyright: ignore
+        pair_kwargs = {} if d is None else {"d": d.cat(d)}
+        v_y, v_none = self.model(x.cat(x), t.cat(t), self.y, **pair_kwargs).chunk(2)  # pyright: ignore
         return v_none + self.scale * (v_y - v_none)
 
 

@@ -173,7 +173,9 @@ def main():
         default=None,
         help="value range of the training images; default from configs/dataset/<dataset>.yaml",
     )
-    s.add_argument("--solver", default="heun", choices=["euler", "heun", "midpoint", "rk4"])
+    s.add_argument(
+        "--solver", default="heun", choices=["euler", "heun", "midpoint", "rk4", "flow_map"]
+    )
     s.add_argument("--steps", type=int, default=50)
     s.add_argument(
         "--guidance", type=float, default=1.0, help="guidance scale for class-conditional models"

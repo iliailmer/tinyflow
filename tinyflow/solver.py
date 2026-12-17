@@ -132,9 +132,22 @@ class RK4(ODESolver):
         return x + h / 6 * (k1 + k2 * 2 + k3 * 2 + k4)
 
 
+class FlowMapSolver(ODESolver):
+    """Finite-step flow map integrator: x_{t+h} = x_t + h * u(x_t, t, d=h) (1 NFE/step)."""
+
+    nfe_per_step = 1
+
+    def step(self, h: T | float, t: T, x: T) -> T:
+        d = h if isinstance(h, T) else T([h])
+        t_b = t.reshape(1, 1).expand(x.shape[0], 1)
+        d_b = d.reshape(1, 1).expand(x.shape[0], 1)
+        return x + h * self.rhs(x, t_b, d=d_b)  # pyright: ignore
+
+
 SOLVERS: dict[str, type[ODESolver]] = {
     "euler": Euler,
     "midpoint": MidpointSolver,
     "heun": Heun,
     "rk4": RK4,
+    "flow_map": FlowMapSolver,
 }

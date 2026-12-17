@@ -14,7 +14,12 @@ from tinyflow.nn_utils.conv import (
     zero_init_conv,
 )
 from tinyflow.nn_utils.time_embedding import SinusoidalTimeEmbedding, TimeEmbedding
-from tinyflow.nn_utils.transformer import AdaLNFinalLayer, DiTBlock, rope_freqs_2d
+from tinyflow.nn_utils.transformer import (
+    AdaLNFinalLayer,
+    DiTBlock,
+    rope_freqs_2d,
+    zero_init_linear,
+)
 
 
 class BaseNeuralNetwork:
@@ -39,13 +44,18 @@ class MLPNetwork(BaseNeuralNetwork):
         time_embed_dim: int,
         hidden_dims: list[int] | None = None,
         activation: str = "elu",
+        two_time: bool = False,
     ):
         super().__init__()
         if hidden_dims is None:
             hidden_dims = [64, 128, 64]
 
         self.activation = activation
+        self.two_time = two_time
         self.time_embed = TimeEmbedding(time_embed_dim)
+        if two_time:
+            self.step_embed = TimeEmbedding(time_embed_dim)
+            zero_init_linear(self.step_embed.fc2)
         prev_dim = in_dim + time_embed_dim
         for i, hidden_dim in enumerate(hidden_dims):
             setattr(self, f"layer{i}", nn.Linear(prev_dim, hidden_dim))
@@ -66,20 +76,23 @@ class MLPNetwork(BaseNeuralNetwork):
         logger.warning("Unknown activation function, defaulting to Swish")
         return x.swish()
 
-    def __call__(self, x: Tensor, t: Tensor) -> Tensor:
+    def __call__(self, x: Tensor, t: Tensor, d: Tensor | None = None) -> Tensor:
         """
         Forward pass.
 
         Args:
             x: Input state tensor, shape (batch_size, in_dim)
             t: Time tensor, shape (batch_size, 1)
+            d: Optional step/interval size (t_end - t_start), shape (batch_size, 1)
 
         Returns:
-            Predicted velocity, shape (batch_size, out_dim)
+            Predicted velocity (or average velocity when two_time=True), shape (batch_size, out_dim)
         """
-        # Concatenate time with input
-        t = self.time_embed(t)
-        x = x.cat(t, dim=-1)
+        t_emb = self.time_embed(t)
+        if self.two_time:
+            d_in = Tensor.zeros_like(t) if d is None else d
+            t_emb = t_emb + self.step_embed(d_in)
+        x = x.cat(t_emb, dim=-1)
 
         # Forward through hidden layers with activation
         for i in range(self.num_layers - 1):
@@ -288,6 +301,7 @@ class DiT(BaseNeuralNetwork):
         long_skip: bool = True,
         qk_norm: bool = True,
         zero_init: bool = True,
+        two_time: bool = False,
     ):
         super().__init__()
         if image_size % patch_size != 0:
@@ -313,6 +327,7 @@ class DiT(BaseNeuralNetwork):
         self.head_dim = head_dim
         self.num_classes = num_classes
         self.long_skip = long_skip
+        self.two_time = two_time
 
         self.patch_embed = nn.Conv2d(
             in_channels, hidden_dim, kernel_size=patch_size, stride=patch_size
@@ -322,8 +337,15 @@ class DiT(BaseNeuralNetwork):
             nn.Linear(time_embed_dim, hidden_dim),
             nn.Linear(hidden_dim, hidden_dim),
         ]
+        if two_time:
+            self.step_embed = SinusoidalTimeEmbedding(time_embed_dim)
+            self.step_mlp = [
+                nn.Linear(time_embed_dim, hidden_dim),
+                zero_init_linear(nn.Linear(hidden_dim, hidden_dim)),
+            ]
         if num_classes:
             self.class_embed = nn.Embedding(num_classes + 1, hidden_dim)
+            # Keep lazy so Trainer's joint T.realize(*optim.params) realizes all RNG weights together
             self.class_embed.weight = Tensor.randn(num_classes + 1, hidden_dim) * 0.02
 
         self.blocks = [
@@ -344,20 +366,27 @@ class DiT(BaseNeuralNetwork):
             hidden_dim, patch_size * patch_size * self.out_channels, zero_init=zero_init
         )
 
-    def __call__(self, x: Tensor, t: Tensor, y: Tensor | None = None) -> Tensor:
+    def __call__(
+        self, x: Tensor, t: Tensor, y: Tensor | None = None, d: Tensor | None = None
+    ) -> Tensor:
         """
         Args:
             x: Images, shape (batch_size, in_channels, image_size, image_size)
             t: Time, shape (batch_size, 1)
             y: Class labels, shape (batch_size,); None means "no class"
+            d: Optional step/interval size (t_end - t_start), shape (batch_size, 1)
 
         Returns:
-            Predicted velocity, shape (batch_size, out_channels, image_size, image_size)
+            Predicted velocity (or average velocity when two_time=True),
+            shape (batch_size, out_channels, image_size, image_size)
         """
         B = int(x.shape[0])
         g, p = self.grid_size, self.patch_size
 
         c = self.time_mlp[1](self.time_mlp[0](self.time_embed(t)).swish())
+        if self.two_time:
+            d_in = Tensor.zeros_like(t) if d is None else d
+            c = c + self.step_mlp[1](self.step_mlp[0](self.step_embed(d_in)).swish())
         if self.num_classes:
             if y is None:
                 y = Tensor.full((B,), self.num_classes, dtype="int32")
