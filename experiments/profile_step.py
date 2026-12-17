@@ -26,9 +26,10 @@ from tinygrad.nn.state import get_parameters
 from tinygrad.tensor import Tensor as T
 
 from tinyflow.losses import mse
-from tinyflow.nn import UNet
+from tinyflow.nn import DiT, UNet
 from tinyflow.nn_utils.attention import SelfAttention
 from tinyflow.nn_utils.conv import Downsample, Upsample
+from tinyflow.nn_utils.transformer import DiTBlock
 from tinyflow.path import AffinePath
 from tinyflow.path.scheduler import LinearScheduler
 from tinyflow.time_sampler import UniformTimeSampler
@@ -46,19 +47,36 @@ def make_trainer(args):
     m = OmegaConf.load(f"configs/model/{args.model_config}.yaml").model
     m = OmegaConf.merge(m, OmegaConf.from_dotlist(args.set))
     channels, size = IMAGE_SHAPES[args.dataset]
-    model = UNet(
-        in_channels=channels,
-        image_size=size,
-        channels=list(m.channels),
-        blocks_per_level=m.blocks_per_level,
-        attention_resolutions=list(m.attention_resolutions),
-        num_heads=m.get("num_heads", 4),
-        time_embed_dim=m.time_embed_dim,
-        dropout=m.get("dropout", 0.0),
-        num_classes=m.get("num_classes", 0),
-        adaptive_norm=m.get("adaptive_norm", True),
-        zero_init=m.get("zero_init", True),
-    )
+    if m.type == "dit":
+        model = DiT(
+            in_channels=channels,
+            image_size=size,
+            patch_size=m.get("patch_size", 2),
+            hidden_dim=m.hidden_dim,
+            depth=m.depth,
+            num_heads=m.num_heads,
+            mlp_dim=m.get("mlp_dim", None),
+            time_embed_dim=m.get("time_embed_dim", 256),
+            dropout=m.get("dropout", 0.0),
+            num_classes=m.get("num_classes", 0),
+            long_skip=m.get("long_skip", True),
+            qk_norm=m.get("qk_norm", True),
+            zero_init=m.get("zero_init", True),
+        )
+    else:
+        model = UNet(
+            in_channels=channels,
+            image_size=size,
+            channels=list(m.channels),
+            blocks_per_level=m.blocks_per_level,
+            attention_resolutions=list(m.attention_resolutions),
+            num_heads=m.get("num_heads", 4),
+            time_embed_dim=m.time_embed_dim,
+            dropout=m.get("dropout", 0.0),
+            num_classes=m.get("num_classes", 0),
+            adaptive_norm=m.get("adaptive_norm", True),
+            zero_init=m.get("zero_init", True),
+        )
     trainer = Trainer(
         model=model,
         optim=Adam(get_parameters(model), lr=1e-4),
@@ -120,7 +138,7 @@ NO_TIME_BLOCKS = (SelfAttention, Downsample, Upsample)
 
 
 class Recorder:
-    """Stands in for a UNet block and records the block's input shape."""
+    """Stands in for a model block and records its input shapes."""
 
     def __init__(self, name, block, records):
         self.name, self.block, self.records = name, block, records
@@ -128,25 +146,29 @@ class Recorder:
     def __call__(self, h, *args):
         no_time = isinstance(self.block, NO_TIME_BLOCKS)
         t_emb = None if no_time or not args else args[0]
+        extra = args[1:] if not no_time and len(args) > 1 else ()
         self.records.append(
-            (self.name, self.block, h.shape, None if t_emb is None else t_emb.shape)
+            (self.name, self.block, h.shape, None if t_emb is None else t_emb.shape, extra)
         )
         return self.block(h) if isinstance(self.block, SelfAttention) else self.block(h, *args)
 
 
-def block_inputs(model: UNet, shape) -> list:
-    """(name, block, input shape, time vector shape) of each UNet block, in call order."""
+def block_inputs(model: UNet | DiT, shape) -> list:
+    """(name, block, input shape, time vector shape, extra args) of each block, in call order."""
     records = []
     groups = []
-    for i, stages in enumerate(model.encoder):
-        for j, blocks in enumerate(stages):
-            groups.append((f"enc{i}.{j}", blocks))
-    groups.append(("down", model.downsamples))
-    groups.append(("mid", model.bottleneck))
-    for i, stages in enumerate(model.decoder):
-        for j, blocks in enumerate(stages):
-            groups.append((f"dec{i}.{j}", blocks))
-    groups.append(("up", model.upsamples))
+    if isinstance(model, DiT):
+        groups.append(("blk", model.blocks))
+    else:
+        for i, stages in enumerate(model.encoder):
+            for j, blocks in enumerate(stages):
+                groups.append((f"enc{i}.{j}", blocks))
+        groups.append(("down", model.downsamples))
+        groups.append(("mid", model.bottleneck))
+        for i, stages in enumerate(model.decoder):
+            for j, blocks in enumerate(stages):
+                groups.append((f"dec{i}.{j}", blocks))
+        groups.append(("up", model.upsamples))
     originals = [list(blocks) for _, blocks in groups]
     for prefix, blocks in groups:
         blocks[:] = [Recorder(f"{prefix}.{j}", b, records) for j, b in enumerate(blocks)]
@@ -156,14 +178,14 @@ def block_inputs(model: UNet, shape) -> list:
     return records
 
 
-def time_block(block, x_shape, t_shape, repeats: int):
+def time_block(block, x_shape, t_shape, extra, repeats: int):
     """Median seconds and FLOPs of forward + backward of one block (input and weight gradients)."""
     params = get_parameters(block)
     no_time = isinstance(block, NO_TIME_BLOCKS)
 
     @TinyJit
     def forward_backward(x, t_emb):
-        out = block(x) if no_time else block(x, t_emb)
+        out = block(x) if no_time else block(x, t_emb, *extra)
         loss = out.square().mean()
         return loss.realize(*loss.gradient(x, *params))
 
@@ -186,15 +208,18 @@ def time_block(block, x_shape, t_shape, repeats: int):
 def describe(block) -> str:
     if isinstance(block, SelfAttention):
         return f"SelfAttention {block.channels}"
+    if isinstance(block, DiTBlock):
+        return f"DiTBlock {block.dim} ({block.num_heads}h)"
     return f"{type(block).__name__} {block.in_channels}->{block.out_channels}"
 
 
 def print_layers(model, shape, repeats: int):
     rows = []
-    for name, block, x_shape, t_shape in block_inputs(model, shape):
-        seconds, ops = time_block(block, x_shape, t_shape, repeats)
+    for name, block, x_shape, t_shape, extra in block_inputs(model, shape):
+        seconds, ops = time_block(block, x_shape, t_shape, extra, repeats)
         n_params = sum(p.numel() for p in get_parameters(block))
-        rows.append((name, describe(block), x_shape[-1], n_params, seconds, ops))
+        size_val = x_shape[1] if isinstance(block, DiTBlock) else x_shape[-1]
+        rows.append((name, describe(block), size_val, n_params, seconds, ops))
     total = sum(r[4] for r in rows)
     print(f"\nBlocks, forward + backward each on its own ({total * 1e3:.1f} ms in all):")
     print(
