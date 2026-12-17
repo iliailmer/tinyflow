@@ -1,0 +1,30 @@
+# @package _global_
+
+defaults:
+  - override /time_sampler: der
+  - override /solver: euler
+
+training:
+  num_epochs: 50
+  step_size: 0.02  # 50 Euler steps on the simplex ODE
+  n_samples: 4
+  temperature: 0.85
+  time_schedule: der
+  log_interval: 10
+  save_model: true
+  generate_samples: true
+  log_artifacts: true
+  ema_decay: 0.999
+  grad_clip: 1.0
+  ot_pairing: false
+  label_dropout: 0.0
+  guidance_scale: 1.0
+  checkpoint_every: null
+  resume: null
+  init_weights: null
+  flow_map: null
+  flow_map_max_steps: 32
+  flow_map_bootstrap: 0.5
+  frozen_teacher: true
+  teacher_weights: null
+  teacher_temperature: 1.0

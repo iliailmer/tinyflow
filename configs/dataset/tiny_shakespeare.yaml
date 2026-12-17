@@ -1,0 +1,13 @@
+# @package _global_
+
+dataset:
+  name: "tiny_shakespeare"
+  type: "text"
+  path: "dataset/tiny_shakespeare/input.txt"
+  seq_len: 128
+  batch_size: 64
+  shuffle: true
+  train: true
+  val_split: 0.1
+  tokenizer: "char"  # "char" or "bpe"
+  vocab_size: 512    # used when tokenizer="bpe"

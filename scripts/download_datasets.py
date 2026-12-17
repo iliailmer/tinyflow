@@ -28,6 +28,14 @@ FASHION_MNIST_URLS = {
 # CIFAR-10 URL
 CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 
+# Tiny Shakespeare URL (~1.1 MB corpus)
+TINY_SHAKESPEARE_URL = (
+    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+)
+
+# TinyStories V2 GPT-4 split (~22 MB clean simple English stories)
+TINYSTORIES_URL = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt"
+
 
 def download_file(url: str, dest: Path, desc: str = "") -> None:
     """Download a file with progress indicator."""
@@ -109,6 +117,42 @@ def download_cifar10() -> None:
         print(f"  - {f.name}")
 
 
+def download_tiny_shakespeare() -> None:
+    """Download Tiny Shakespeare text corpus (~1.1 MB)."""
+    dest_dir = DATASETS_DIR / "tiny_shakespeare"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = dest_dir / "input.txt"
+
+    print("=" * 50)
+    print("Downloading Tiny Shakespeare dataset...")
+    print("=" * 50)
+
+    if dest_file.exists():
+        print(f"  {dest_file} already exists, skipping.")
+        return
+
+    download_file(TINY_SHAKESPEARE_URL, dest_file, "tiny_shakespeare/input.txt")
+    print(f"\nTiny Shakespeare downloaded to: {dest_file} ({dest_file.stat().st_size:,} bytes)")
+
+
+def download_tinystories() -> None:
+    """Download TinyStories V2 GPT-4 clean story corpus (~22 MB)."""
+    dest_dir = DATASETS_DIR / "tinystories"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = dest_dir / "input.txt"
+
+    print("=" * 50)
+    print("Downloading TinyStories dataset...")
+    print("=" * 50)
+
+    if dest_file.exists():
+        print(f"  {dest_file} already exists, skipping.")
+        return
+
+    download_file(TINYSTORIES_URL, dest_file, "tinystories/input.txt")
+    print(f"\nTinyStories downloaded to: {dest_file} ({dest_file.stat().st_size:,} bytes)")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Download datasets for tinyflow training.",
@@ -117,13 +161,14 @@ def main():
 Examples:
   python scripts/download_datasets.py --dataset fashion_mnist
   python scripts/download_datasets.py --dataset cifar10
+  python scripts/download_datasets.py --dataset tiny_shakespeare
   python scripts/download_datasets.py --all
         """,
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        choices=["fashion_mnist", "cifar10"],
+        choices=["fashion_mnist", "cifar10", "tiny_shakespeare", "tinystories"],
         help="Dataset to download",
     )
     parser.add_argument(
@@ -143,6 +188,12 @@ Examples:
 
     if args.all or args.dataset == "cifar10":
         download_cifar10()
+
+    if args.all or args.dataset == "tiny_shakespeare":
+        download_tiny_shakespeare()
+
+    if args.all or args.dataset == "tinystories":
+        download_tinystories()
 
     print("\nDone!")
 
