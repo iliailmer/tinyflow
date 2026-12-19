@@ -4,8 +4,45 @@ from collections.abc import Iterator
 from glob import glob
 
 import numpy as np
-from skimage.io import imread
 from tqdm import tqdm
+
+
+class ArrayLoader:
+    """
+    General-purpose in-memory dataloader for arbitrary NumPy arrays (N, ...).
+
+    Yields ``(x_batch, cond_batch)`` where ``cond_batch`` is ``None`` when ``cond``
+    is omitted, making it work directly with ``Trainer`` for any modality (2D points,
+    embeddings, trajectories, images, or conditional targets).
+    """
+
+    def __init__(
+        self,
+        data: np.ndarray,
+        cond: np.ndarray | None = None,
+        batch_size: int = 64,
+        shuffle: bool = True,
+        drop_last: bool = True,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        if cond is not None and len(cond) != len(data):
+            raise ValueError(f"Got {len(data)} samples and {len(cond)} conditioning entries")
+        self.data = np.asarray(data)
+        self.cond = np.asarray(cond) if cond is not None else None
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+
+    def __len__(self) -> int:
+        full_batches, rest = divmod(len(self.data), self.batch_size)
+        return full_batches if self.drop_last or rest == 0 else full_batches + 1
+
+    def __iter__(self) -> Iterator[tuple[np.ndarray, np.ndarray | None]]:
+        order = np.random.permutation(len(self.data)) if self.shuffle else np.arange(len(self.data))
+        for start in range(0, len(self) * self.batch_size, self.batch_size):
+            idx = order[start : start + self.batch_size]
+            yield self.data[idx], (self.cond[idx] if self.cond is not None else None)
 
 
 def read_idx_images(filename):
@@ -94,6 +131,8 @@ class MNISTLoader(BaseDataloader):
         drop_last: bool = True,
         value_range: tuple[float, float] = (0.0, 1.0),
     ) -> None:
+        from skimage.io import imread
+
         self.path = path
         self.flatten = flatten
         files = sorted(glob(path))

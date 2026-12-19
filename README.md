@@ -25,6 +25,32 @@ Flow matching is an approach to generative modeling that learns to transform a n
 
 ## Quick Start
 
+### Python API (Standalone Library)
+
+`tinyflow` exposes a clean top-level API for training and sampling flow models on any NumPy array without Hydra or MLflow:
+
+```python
+import numpy as np
+from tinygrad.nn.optim import Adam
+from tinygrad.nn.state import get_parameters
+from tinygrad.tensor import Tensor as T
+import tinyflow as tf
+
+# 1. Wrap any (N, ...) NumPy array (pass cond=... for conditional models)
+data = np.random.randn(2048, 2).astype(np.float32) + np.array([2.0, -2.0], dtype=np.float32)
+loader = tf.ArrayLoader(data, batch_size=256)
+
+# 2. Train a velocity field with default OptimalTransportPath + UniformTimeSampler
+model = tf.MLPNetwork(in_dim=2, hidden_dims=[128, 128, 128])
+trainer = tf.Trainer(model, Adam(get_parameters(model), lr=2e-3), ot_pairing=True)
+trainer.train(loader, num_epochs=40)
+
+# 3. Sample via ODE integration (Euler, Heun, MidpointSolver, RK4, or FlowMapSolver)
+samples = tf.Sampler(model, tf.Heun).sample(T.randn(512, 2), tf.uniform_time_grid(20)).numpy()
+```
+
+See standalone scripts in `examples/train_2d_flow.py` and `examples/train_custom_image_dit.py`.
+
 ### Installation
 
 Requires Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
@@ -34,6 +60,8 @@ git clone https://github.com/iliailmer/tinyflow
 cd tinyflow
 uv sync
 ```
+
+Optional extras in `pyproject.toml`: `tinyflow[cli]`, `tinyflow[playground]`, `tinyflow[datasets]`, `tinyflow[viz]`, `tinyflow[hub]`, or `tinyflow[all]`.
 
 ### Datasets
 
