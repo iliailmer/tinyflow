@@ -3,12 +3,13 @@ import pickle
 
 import numpy as np
 from loguru import logger
-from matplotlib import pyplot as plt
 
 from tinyflow.sampler import Sampler
 
 
 def _save_snapshot_row(snapshots, draw, save_path: str) -> str:
+    from matplotlib import pyplot as plt
+
     _, axes = plt.subplots(
         1, len(snapshots), figsize=(30, 4), sharex=True, sharey=True, squeeze=False
     )

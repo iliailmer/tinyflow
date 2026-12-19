@@ -16,8 +16,8 @@ from tqdm.auto import tqdm
 from tinyflow.flow_map import FlowMapObjective
 from tinyflow.losses import mse
 from tinyflow.nn import BaseNeuralNetwork
-from tinyflow.path import Path
-from tinyflow.time_sampler import BaseTimeSampler
+from tinyflow.path import OptimalTransportPath, Path
+from tinyflow.time_sampler import BaseTimeSampler, UniformTimeSampler
 
 
 def clip_grad_norm(params: list[T], max_norm: float, *extra: T) -> T:
@@ -56,8 +56,8 @@ class Trainer:
         self,
         model: BaseNeuralNetwork,
         optim: Optimizer,
-        path: Path,
-        time_sampler: BaseTimeSampler,
+        path: Path | None = None,
+        time_sampler: BaseTimeSampler | None = None,
         loss_fn: Callable = mse,
         lr_scheduler=None,
         gradient_accumulation_steps: int = 1,
@@ -68,14 +68,12 @@ class Trainer:
         sample_prior: Callable[[tuple[int, ...]], T] | None = None,
         objective: FlowMapObjective | None = None,
     ):
-        if time_sampler is None:
-            raise ValueError("Time sampler cannot be None")
         self.model = model
         self.optim = optim
         self.loss_fn = loss_fn
-        self.path = path
+        self.path = path if path is not None else OptimalTransportPath()
         self.lr_scheduler = lr_scheduler
-        self.time_sampler = time_sampler
+        self.time_sampler = time_sampler if time_sampler is not None else UniformTimeSampler()
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.grad_clip = grad_clip
         self.ot_pairing = ot_pairing

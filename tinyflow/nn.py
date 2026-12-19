@@ -40,13 +40,15 @@ class MLPNetwork(BaseNeuralNetwork):
     def __init__(
         self,
         in_dim: int,
-        out_dim: int,
-        time_embed_dim: int,
+        out_dim: int | None = None,
+        time_embed_dim: int = 32,
         hidden_dims: list[int] | None = None,
         activation: str = "elu",
         two_time: bool = False,
     ):
         super().__init__()
+        if out_dim is None:
+            out_dim = in_dim
         if hidden_dims is None:
             hidden_dims = [64, 128, 64]
 
